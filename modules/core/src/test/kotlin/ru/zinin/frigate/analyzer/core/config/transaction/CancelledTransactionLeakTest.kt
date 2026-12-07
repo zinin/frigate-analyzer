@@ -205,8 +205,8 @@ class CancelledTransactionLeakTest : IntegrationTestBase() {
     /**
      * Транзакции у чтения из одного запроса нет, и отмена сразу возвращает его соединение: прерванные на зависшей базе
      * чтения соединений не копят. Следующий получает соединение вместе с недочитанными ответами и просто ждёт их. Здесь
-     * 14 чтений, с которых сняли `@Transactional(readOnly = true)`; новое чтение из одного запроса добавляйте в этот
-     * список.
+     * 14 чтений, с которых сняли `@Transactional(readOnly = true)`, и чтения из одного запроса, добавленные после них;
+     * новое такое чтение добавляйте в этот список.
      */
     @Test
     fun `read made of one query gives its connection back as soon as it is cut off`() {
@@ -227,6 +227,7 @@ class CancelledTransactionLeakTest : IntegrationTestBase() {
             cutOff("getUserZone") { users.getUserZone(CHAT_ID) }
             cutOff("getAuthorizedUsersWithZones") { users.getAuthorizedUsersWithZones() }
             cutOff("getUserLanguage") { users.getUserLanguage(CHAT_ID) }
+            cutOff("findExistingFilePaths") { recordings.findExistingFilePaths(listOf("/recordings/cut-off.mp4")) }
 
             proxy.hold(Hold.NOTHING)
             assertThat(recordings.createRecording(recordingRequest())).isNotNull()

@@ -17,6 +17,16 @@ import java.util.UUID
 interface RecordingEntityRepository : CoroutineCrudRepository<RecordingEntity, UUID> {
     suspend fun findByFilePath(filePath: String): RecordingEntity?
 
+    /**
+     * Пути из [filePaths], у которых уже есть запись. `file_path` уникален: поиск идёт по индексу.
+     * Массив, а не коллекция: коллекцию Spring разворачивает в `IN ($1, …, $n)`, и каждая длина
+     * списка стала бы отдельным подготовленным запросом в бессрочном кэше каждого соединения.
+     */
+    @Query("SELECT file_path FROM recordings WHERE file_path = ANY(:filePaths)")
+    suspend fun findExistingFilePaths(
+        @Param("filePaths") filePaths: Array<String>,
+    ): List<String>
+
     @Query(
         """
         SELECT *

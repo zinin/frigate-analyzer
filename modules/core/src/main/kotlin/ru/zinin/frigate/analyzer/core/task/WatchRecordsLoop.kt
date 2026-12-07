@@ -72,7 +72,7 @@ data class IterationResult(
  * `FirstTimeScanTask.ScanResult.failed` names. So `failed == 0` does not by itself prove the walk
  * saw everything; the WARNs do.
  *
- * Both callers DISCARD [failed]: it reaches neither `/actuator/health` nor the backoff
+ * Every caller DISCARDS [failed]: it reaches neither `/actuator/health` nor the backoff
  * progression, so "observable" above means the log line and nothing else. That is deliberate — the
  * operator-visible consequence of an unwatched camera directory is that its recordings stop being
  * indexed, and the signal-loss monitor already alerts on exactly that, through a louder channel
@@ -127,17 +127,19 @@ class WatchRecordsLoop(
             // key.watchable() returns Watchable; for keys produced by Path.register(...) it's always Path.
             // This is the WatchService contract — no ClassCastException is possible here.
             val dir = key.watchable() as Path
+            var overflowed = false
             try {
                 for (event in key.pollEvents()) {
                     if (event.kind() == OVERFLOW) {
                         // The JDK keeps at most 512 pending events per key; past that it drops ALL
-                        // pending events of the key and queues one OVERFLOW (the kernel's IN_Q_OVERFLOW
-                        // reaches every key the same way). Frigate creates at most 360 files per
-                        // camera-hour, but a copier that writes under a temporary name and renames makes
-                        // two events per file, so a watcher that falls behind such a copy can overflow.
-                        // The files whose events were dropped are not indexed: this line is their only
-                        // trace. Neither processed nor failed.
-                        logger.warn { "Watch events lost (OVERFLOW) in $dir: recordings created there meanwhile may be missing" }
+                        // pending events of the key, queues one OVERFLOW and folds every later event into
+                        // its count until the key is polled (the kernel's IN_Q_OVERFLOW reaches every key
+                        // the same way). So an OVERFLOW comes alone in its batch, and everything created
+                        // since the previous poll has to come from a listing. Frigate creates at most 360
+                        // files per camera-hour, but a copier that writes under a temporary name and
+                        // renames makes two events per file, so a watcher that falls behind such a copy
+                        // can overflow. The directory is re-listed once, after the loop.
+                        overflowed = true
                         continue
                     }
                     if (event.kind() != ENTRY_CREATE) continue
@@ -192,6 +194,25 @@ class WatchRecordsLoop(
                         throw e
                     } catch (e: Exception) {
                         logger.warn(e) { "Event processing failed for $fullPath; counted as failure" }
+                        eventFailures++
+                    }
+                }
+                if (overflowed) {
+                    logger.warn { "Watch events lost (OVERFLOW) in $dir: re-listing it" }
+                    // Same isolation as an event: a failed re-list is counted, not fatal. A recording the
+                    // re-list indexes counts as processed: it stands in for its lost ENTRY_CREATE, and
+                    // a re-list that recovers files beside one failure must not read as an iteration
+                    // with no success, which the supervisor backs off on.
+                    try {
+                        val recovered = recoverLostEvents(dir, watchService, registeredDirs)
+                        processed += recovered.indexed
+                        eventFailures += recovered.failed
+                    } catch (e: ClosedWatchServiceException) {
+                        throw e
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.warn(e) { "Re-listing $dir after OVERFLOW failed; counted as failure" }
                         eventFailures++
                     }
                 }
@@ -356,11 +377,43 @@ class WatchRecordsLoop(
     }
 
     /**
-     * Indexes the `.mp4` files already inside [cameraDir], a camera directory this process has just
-     * taken a watch key on. Direct children only, in name order, regular files only — symlinks,
-     * nested directories and foreign files (thumbnails, temp files) are skipped silently.
-     * Create-or-find: a file that raced the registration and also arrives as ENTRY_CREATE ends up as
-     * one row and one "Recording already exists" WARN.
+     * Re-lists [dir] after its watch key overflowed, so the recordings whose events the JDK dropped are
+     * indexed after all. A camera directory is listed as a new one is ([indexExistingRecordings]); a
+     * directory above it — an hour, a date, the root — is walked again ([registerAllDirs]), which
+     * registers the subdirectories whose ENTRY_CREATE was lost and lists the camera directories among
+     * them. Returns what the listings indexed and what failed, summed over the directories listed.
+     *
+     * The kernel's IN_Q_OVERFLOW reaches every key: then every camera directory in the window is listed
+     * once — a walk lists only the ones it registers for the first time — and the directories above them
+     * are walked again. At the default `WATCH_PERIOD` that is two days of recordings, one listing and
+     * one database lookup per camera directory.
+     */
+    internal suspend fun recoverLostEvents(
+        dir: Path,
+        watchService: WatchService,
+        registeredDirs: ConcurrentMap<Path, WatchKey>,
+    ): CatchUpResult {
+        if (depthFromRoot(dir, recordsWatcherProperties.folder) == CAMERA_DEPTH) {
+            return indexExistingRecordings(dir)
+        }
+        var indexed = 0
+        var failed = 0
+        for (cameraDir in registerAllDirs(dir, watchService, registeredDirs).newCameraDirs) {
+            val result = indexExistingRecordings(cameraDir)
+            indexed += result.indexed
+            failed += result.failed
+        }
+        return CatchUpResult(indexed = indexed, failed = failed)
+    }
+
+    /**
+     * Indexes the `.mp4` files already inside [cameraDir]: a camera directory this process has just
+     * taken a watch key on, or one whose events overflowed ([recoverLostEvents]). Direct children only,
+     * in name order, regular files only — symlinks, nested directories and foreign files (thumbnails,
+     * temp files) are skipped silently. One lookup first finds the paths the database already has, and
+     * only the rest go through create-or-find, so a re-list does not log a "Recording already exists"
+     * WARN for every file it finds indexed. A file that raced the registration and also arrives as
+     * ENTRY_CREATE still ends up as one row and one such WARN.
      *
      * Throws only on cancellation. A file that fails is counted and skipped; a directory that cannot
      * be listed (removed under us) counts as one failure. Per-file WARNs collapse into one summary
@@ -377,11 +430,14 @@ class WatchRecordsLoop(
                 logger.warn { "Catch-up: cannot list $cameraDir (${e.message})" }
                 return CatchUpResult(indexed = 0, failed = 1)
             }
+        // By name before any stat: a copier's temporary file can be renamed away before its stat.
+        val recordings = children.filter { isRecordingName(it) }
+        val known = indexedAlready(cameraDir, recordings)
         var indexed = 0
         var failed = 0
-        for (file in children) {
+        for (file in recordings) {
+            if (file.absolutePathString() in known) continue
             try {
-                if (!isRecordingName(file)) continue
                 val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
                 if (!attrs.isRegularFile) continue
                 indexRecording(file, attrs.creationTime().toInstant())
@@ -403,6 +459,28 @@ class WatchRecordsLoop(
             logger.info { "Catch-up: indexed $indexed recordings already present in $cameraDir" }
         }
         return CatchUpResult(indexed = indexed, failed = failed)
+    }
+
+    /**
+     * The paths among [files] that the database already has, in one query. A failed lookup is logged
+     * and taken as "none": create-or-find then decides for every file, as it did before the lookup.
+     */
+    private suspend fun indexedAlready(
+        cameraDir: Path,
+        files: List<Path>,
+    ): Set<String> {
+        if (files.isEmpty()) return emptySet()
+        return try {
+            recordingEntityHelper.findExistingFilePaths(files.map { it.absolutePathString() })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn {
+                "Catch-up: cannot look up the recordings already indexed in $cameraDir (${e.message}); " +
+                    "creating or finding each"
+            }
+            emptySet()
+        }
     }
 
     /** Create-or-find of one recording file; shared by ENTRY_CREATE and [indexExistingRecordings]. */

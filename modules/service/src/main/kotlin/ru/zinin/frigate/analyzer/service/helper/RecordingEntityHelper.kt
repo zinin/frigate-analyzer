@@ -29,4 +29,7 @@ class RecordingEntityHelper(
 
         throw IllegalStateException("Something went wrong when creating recording for $request")
     }
+
+    /** Пути из [filePaths], у которых уже есть запись; см. [RecordingEntityService.findExistingFilePaths]. */
+    suspend fun findExistingFilePaths(filePaths: Collection<String>): Set<String> = recordingEntityService.findExistingFilePaths(filePaths)
 }

@@ -49,6 +49,12 @@ class RecordingEntityServiceImpl(
         return recordingId
     }
 
+    override suspend fun findExistingFilePaths(filePaths: Collection<String>): Set<String> {
+        // `IN ()` is not valid SQL.
+        if (filePaths.isEmpty()) return emptySet()
+        return repository.findExistingFilePaths(filePaths.toTypedArray()).toSet()
+    }
+
     @Transactional
     override suspend fun findUnprocessedRecordings(limit: Int): List<RecordingDto> {
         val fifteenMinusAgo = clock.instant().minus(15, ChronoUnit.MINUTES)

@@ -193,7 +193,8 @@ stall into failures. Why and how: `docs/r2dbc-cancelled-transaction-leak.md`.
 without a transaction a cut-off read gives its connection back at once instead of holding it until
 the stalled database answers `BEGIN` and `ROLLBACK`. Open a transaction only for several statements
 that must agree, or for a write. `CancelledTransactionLeakTest` checks the 14 reads that used to
-carry one, listed there by name: add a new read made of one query to that list.
+carry one and the reads made of one query added since, listed there by name: add a new one to that
+list.
 
 ## Patterns
 
