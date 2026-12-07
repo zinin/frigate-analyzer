@@ -117,7 +117,7 @@ All settings use environment variables with sensible defaults. Key variables:
 |----------|---------|-------------|
 | `FRIGATE_RECORDS_FOLDER` | `/mnt/data/frigate/recordings` | Path to Frigate recordings |
 | `DISABLE_FIRST_SCAN` | `true` | Startup scan is an opt-in backfill — set to `false` to run it once |
-| `WATCH_PERIOD` | `P1D` | ISO-8601 duration — how far back to watch for recordings |
+| `WATCH_PERIOD` | `P1D` | ISO-8601 duration — how far back to watch for recordings; recordings copied in later are noticed only while their date is inside this window |
 | `FIRST_SCAN_PERIOD` | = `WATCH_PERIOD`, truncated to whole days | ISO-8601 duration — how far back the startup backfill indexes files (whole days, UTC; `P0D` = today only) |
 | `FFMPEG_PATH` | `/usr/bin/ffmpeg` | Path to ffmpeg binary — used by exports and by the event storyboard of AI descriptions and the notification judge; without it every storyboard fails with a WARN, and descriptions and the judge work from the frames alone |
 | `FFPROBE_PATH` | `/usr/bin/ffprobe` | Path to ffprobe binary — reads the parameters of an export before it is re-encoded to fit the Telegram 50 MB limit, and the video durations the event storyboard needs; without it every storyboard fails with a WARN, and descriptions and the judge work from the frames alone |

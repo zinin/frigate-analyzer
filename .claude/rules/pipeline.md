@@ -102,6 +102,23 @@ the fact. Three rules, all in `preVisitDirectory`:
   invariant: no recording file is ever enumerated during registration**, and the log line shows it
   directly (`... visited 320 entries (0 files, 0 failed) in 41ms`).
 
+Registration itself never lists files, but a runtime sub-walk is followed by a catch-up. Frigate
+creates `HH/<camera>/` and drops the first segment into it before the watch key on that directory
+exists, so that file never produces ENTRY_CREATE — the first segment of an hour used to go missing
+this way. After a `runIteration` sub-walk, `indexExistingRecordings` lists the direct `.mp4`
+children of every camera directory the walk registered for the first time
+(`RegistrationResult.newCameraDirs`) and indexes them create-or-find, the same way as a file event.
+The startup walk and a WatchService re-creation (both in `WatchRecordsTask.ensureWatchService`)
+ignore the list, so nothing is enumerated there. One INFO `Catch-up: indexed N recordings already
+present in <dir>` per directory that held files; a failed file is a WARN and one `eventFailures`
+(per-file WARNs collapse after `FAILURE_LOG_LIMIT = 100`), an unlistable directory counts once. A
+file created between the registration and the listing arrives twice — through the listing and as
+an event — and costs one `Recording already exists` WARN.
+
+`OVERFLOW` (events dropped past the JDK's 512 pending events per watch key) is logged as a WARN
+naming the directory; nothing is re-listed. A Frigate camera-hour directory holds at most 360
+ten-second segments, so with Frigate's layout it cannot fire.
+
 The cutoff is computed once per traversal so a walk crossing midnight cannot apply two different
 windows. A date directory whose first path segment under the root is not the date itself triggers a
 WARN (`isDateAtUnexpectedDepth`) — once per TRAVERSAL, not once per process: the flag is a local of
