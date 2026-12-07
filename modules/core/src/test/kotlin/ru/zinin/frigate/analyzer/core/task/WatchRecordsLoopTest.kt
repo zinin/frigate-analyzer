@@ -715,6 +715,28 @@ class WatchRecordsLoopTest {
         }
 
     @Test
+    fun `indexExistingRecordings skips a temporary file that vanished before its stat`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-vanished-part")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                Files.createFile(camera.resolve("00.05.mp4"))
+                val temp = Files.createFile(camera.resolve("00.05.mp4.part"))
+                stubParseAndCreate()
+                coEvery { recordingEntityHelper.createRecording(any()) } answers {
+                    Files.delete(temp)
+                    UUID.randomUUID()
+                }
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                assertEquals(CatchUpResult(indexed = 1, failed = 0), result)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
     fun `runIteration indexes recordings already inside a newly created hour directory`() =
         runTest {
             val root = Files.createTempDirectory("wrl-catch-up")

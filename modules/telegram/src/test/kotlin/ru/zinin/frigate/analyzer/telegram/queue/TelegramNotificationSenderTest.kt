@@ -52,6 +52,7 @@ import java.io.IOException
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.Locale
 import java.util.UUID
@@ -143,6 +144,7 @@ class TelegramNotificationSenderTest {
         frameIds: SharedFrameIds = SharedFrameIds(),
         descriptionHandle: Deferred<Result<DescriptionResult>>? = null,
         data: RecordingNotificationData = data(),
+        language: String? = "ru",
     ) = RecordingNotificationTask(
         id = UUID.randomUUID(),
         chatId = 12345L,
@@ -150,7 +152,7 @@ class TelegramNotificationSenderTest {
         visualizedFrames = frames(frameCount),
         recordingId = recordingId,
         frameIds = frameIds,
-        language = "ru",
+        language = language,
         descriptionHandle = descriptionHandle,
     )
 
@@ -704,5 +706,59 @@ class TelegramNotificationSenderTest {
 
             val edit = assertIs<EditChatMessageText>(requests.last())
             assertContains(edit.richMessage!!.html!!, "<h2>⏰ Запоздало: запись от 12:45, 2 ч 5 мин назад</h2>")
+        }
+
+    @Test
+    fun `a send retry keeps the age measured when the task was picked up`() =
+        runTest {
+            var current = now
+            val mutableClock =
+                object : Clock() {
+                    override fun getZone(): ZoneId = ZoneOffset.UTC
+
+                    override fun withZone(zone: ZoneId): Clock = this
+
+                    override fun instant(): Instant = current
+                }
+            val retryingSender =
+                TelegramNotificationSender(
+                    bot,
+                    quickExportHandler,
+                    renderer,
+                    runnerProvider,
+                    mutableClock,
+                    NotificationLateProperties(),
+                    durations,
+                )
+            val requests = mutableListOf<Request<*>>()
+            coEvery { bot.execute(capture(requests)) } answers {
+                if (requests.size == 1) {
+                    current = current.plus(Duration.ofHours(1))
+                    throw IOException("connection reset")
+                }
+                richResult(count = 2)
+            }
+
+            retryingSender.send(createTask(data = data(recordedAt = now.minus(Duration.ofMinutes(125)), recordedAtTime = "12:45")))
+
+            assertEquals(2, requests.size)
+            for (request in requests) {
+                val sent = assertIs<SendRichMessage>(request)
+                assertContains(sent.richMessage.html!!, "<h2>⏰ Запоздало: запись от 12:45, 2 ч 5 мин назад</h2>")
+            }
+        }
+
+    @Test
+    fun `an English recipient gets the English late heading`() =
+        runTest {
+            val html =
+                sentHtml(
+                    createTask(
+                        language = "en",
+                        data = data(recordedAt = now.minus(Duration.ofMinutes(125)), recordedAtTime = "12:45"),
+                    ),
+                )
+
+            assertContains(html, "<h2>⏰ Late: recorded at 12:45, 2 h 5 min ago</h2>")
         }
 }

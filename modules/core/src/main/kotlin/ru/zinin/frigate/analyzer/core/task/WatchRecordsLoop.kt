@@ -381,8 +381,9 @@ class WatchRecordsLoop(
         var failed = 0
         for (file in children) {
             try {
+                if (!isRecordingName(file)) continue
                 val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!attrs.isRegularFile || !isRecordingName(file)) continue
+                if (!attrs.isRegularFile) continue
                 indexRecording(file, attrs.creationTime().toInstant())
                 indexed++
             } catch (e: CancellationException) {

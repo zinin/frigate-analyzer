@@ -40,8 +40,9 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
     }
 
     @Test
-    fun `findActive filters by camera and bounded last seen timestamp window`() {
+    fun `findActive filters by camera and the ttl window around a single sighting`() {
         runBlocking {
+            // Every track here is seen once (creationTimestamp == lastSeenAt): the window is the old one around that sighting. Spans are covered by the tests below.
             val activeFront = track(camId = "front", lastSeenAt = baseTime)
             val nearFutureFront = track(camId = "front", lastSeenAt = baseTime.plusSeconds(60))
             val farFutureFront = track(camId = "front", lastSeenAt = baseTime.plusSeconds(300))
@@ -225,12 +226,13 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
                 y2 = 1f,
                 lastSeenAt = baseTime.minusSeconds(60),
                 lastRecordingId = olderRecording.id!!,
-                updatedAt = baseTime,
+                updatedAt = baseTime.plusSeconds(5),
             )
 
             val actual = repository.findById(track.id!!)!!
             assertEquals(baseTime.minusSeconds(60), actual.creationTimestamp)
             assertEquals(baseTime, actual.lastSeenAt)
+            assertEquals(baseTime.plusSeconds(5), actual.updatedAt)
         }
     }
 

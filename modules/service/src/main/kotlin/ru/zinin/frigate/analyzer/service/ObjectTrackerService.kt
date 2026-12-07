@@ -35,6 +35,9 @@ interface ObjectTrackerService {
      */
     fun markObserved(recording: RecordingDto)
 
-    /** Removes tracks with `last_seen_at < threshold`. Returns deleted row count. */
+    /**
+     * Removes tracks nothing inserted or matched since now − cleanup-retention, by server time
+     * (`updated_at`), not the recording time in `last_seen_at`. Returns deleted row count.
+     */
     suspend fun cleanupExpired(): Long
 }
