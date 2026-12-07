@@ -96,7 +96,9 @@ application:
       inner-iou: ${NOTIFICATIONS_TRACK_INNER_IOU:0.5}
       confidence-floor: ${NOTIFICATIONS_TRACK_CONFIDENCE_FLOOR:0.3}
       cleanup-interval-ms: ${NOTIFICATIONS_TRACK_CLEANUP_INTERVAL_MS:3600000}
-      cleanup-retention: ${NOTIFICATIONS_TRACK_CLEANUP_RETENTION:PT1H}
+      # How long a track outlives its last match, in server time. 48h covers WATCH_PERIOD's today
+      # and yesterday (UTC), so recordings that arrive late still find the tracks around them.
+      cleanup-retention: ${NOTIFICATIONS_TRACK_CLEANUP_RETENTION:PT48H}
       # Defaults to ttl, which makes reappearance detection a no-op (ttl also bounds findActive).
       # The default references the resolved property rather than $NOTIFICATIONS_TRACK_TTL, so it
       # follows ttl from whichever source sets it — env, the docker profile yaml, a CLI argument.

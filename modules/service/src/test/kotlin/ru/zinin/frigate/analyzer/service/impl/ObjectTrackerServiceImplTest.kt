@@ -694,9 +694,12 @@ class ObjectTrackerServiceImplTest {
     @Test
     fun `cleanupExpired delegates to repo with now-minus-retention`() =
         runTest {
+            // An explicit retention: the default is pinned by ObjectTrackerPropertiesBindingTest.
+            val oneHour = ObjectTrackerProperties(cleanupRetention = Duration.ofHours(1))
+            val svc = ObjectTrackerServiceImpl(repo, uuid, clock, oneHour, transactionalOperator)
             coEvery { repo.deleteExpired(any()) } returns 7L
 
-            val deleted = service.cleanupExpired()
+            val deleted = svc.cleanupExpired()
 
             assertEquals(7L, deleted)
             coVerify { repo.deleteExpired(Instant.parse("2026-04-27T11:00:00Z")) }

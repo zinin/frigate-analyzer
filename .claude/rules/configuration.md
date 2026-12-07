@@ -357,7 +357,7 @@ Settings under `application.notifications` in `application.yaml`. Object tracker
 | `NOTIFICATIONS_TRACK_INNER_IOU` | 0.5 | IoU threshold for clustering same-class detections within one recording. |
 | `NOTIFICATIONS_TRACK_CONFIDENCE_FLOOR` | 0.3 | Ignore low-confidence detections before clustering/tracking. |
 | `NOTIFICATIONS_TRACK_CLEANUP_INTERVAL_MS` | 3600000 | `@Scheduled` cleanup job period in milliseconds. |
-| `NOTIFICATIONS_TRACK_CLEANUP_RETENTION` | 1h | DELETE rows with `updated_at < now() - retention`. `updated_at` is the server time of a track's last insert or match, not a recording time, so the tracks of a backlog processed hours late live while it is drained — as long as each track is matched again within the retention. A drain so slow that an object stays out of the recordings for longer than that in server time, while still within TTL in recording time, loses the track, and the object is announced again: raise the retention for such a drain. Larger than TTL. |
+| `NOTIFICATIONS_TRACK_CLEANUP_RETENTION` | 48h | DELETE rows with `updated_at < now() - retention`. `updated_at` is the server time of a track's last insert or match, not a recording time. The default covers the whole window the watcher indexes (`WATCH_PERIOD` P1D: today and yesterday, UTC), so a recording that arrives late — a backlog drained hours late, files copied in afterwards — still finds the tracks of the recordings processed around its time instead of announcing an object that was in view all along; raise it together with `WATCH_PERIOD`. Matching stays bounded by TTL in recording time, so a longer retention only keeps more rows. Must be >= TTL. |
 | `NOTIFICATIONS_TRACK_REAPPEAR_GAP` | = TTL | Matched track absent longer than this → notify as `REAPPEARED`. Must be > 0 and <= TTL; defaulting to TTL makes it a no-op (the comparison is strict, and TTL also bounds `findActive`). |
 | `NOTIFICATIONS_TRACK_REAPPEAR_CLASSES` | (empty) | Comma-separated classes allowed to notify as `REAPPEARED`. Empty = all classes (no-op). Matching is case-insensitive and trims; blank entries are ignored, but a list of nothing but blanks fails at binding. Does **not** affect `NEW_OBJECTS` — a class left out still notifies the first time it is seen. Unrelated to `DETECTION_FILTER_CLASSES`. |
 | `NOTIFICATIONS_LATE_THRESHOLD` | PT10M | Age (now − `recordTimestamp`) above which a recording notification gets the late heading (`notification.recording.title.late`: "⏰ Late: recorded at 12:45, 2 h 5 min ago") instead of the usual one. Measured when the Telegram queue picks the task up, once per recipient (`TelegramNotificationSender`); neither send retries nor the description edit re-measure it. The cause of the delay does not matter. `0` / `PT0S` turns it off, a negative value fails startup. |
@@ -408,16 +408,16 @@ notification, in line with the tracker's fail-open bias. A separate, shorter int
 would trade these rare false positives for blind windows after every minor hiccup; revisit only if
 production shows the pattern.
 
-Raising TTL on its own will not start: `cleanup-retention >= ttl` is validated in
-`ObjectTrackerProperties.init` and defaults to 1h, so the container fails at binding time with a
-`cleanup-retention` message. (A `reappear-gap` message cannot appear in that scenario — the gap
-follows TTL by default; it fires only when `NOTIFICATIONS_TRACK_REAPPEAR_GAP` is explicitly set
-above TTL.) The three move together:
+Raising TTL above the retention will not start: `cleanup-retention >= ttl` is validated in
+`ObjectTrackerProperties.init`, so the container fails at binding time with a `cleanup-retention`
+message. With the 48h default that takes a TTL above 48h; raise the retention with it. (A
+`reappear-gap` message cannot appear in that scenario — the gap follows TTL by default; it fires only
+when `NOTIFICATIONS_TRACK_REAPPEAR_GAP` is explicitly set above TTL.) A long TTL and its gap move
+together:
 
 ```
 NOTIFICATIONS_TRACK_TTL=PT12H
 NOTIFICATIONS_TRACK_REAPPEAR_GAP=PT1H
-NOTIFICATIONS_TRACK_CLEANUP_RETENTION=PT48H
 ```
 
 Per-user toggles for recording detections and camera signal-loss alerts are stored in `telegram_users.notifications_recording_enabled` / `notifications_signal_enabled` (default `true`). Global toggles in `app_settings`: `notifications.recording.global_enabled`, `notifications.signal.global_enabled`. OWNER manages globals via `/notifications`.

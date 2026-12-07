@@ -86,7 +86,8 @@ Migrations location: `docker/liquibase/migration/`
 Index: `idx_object_tracks_cam_lastseen (cam_id, last_seen_at DESC)`. Cleanup via `ObjectTracksCleanupTask`,
 by `updated_at` — not by `last_seen_at`, which is a recording time: a backlog processed hours late
 would otherwise lose its tracks at the next hourly cleanup while it is still being drained. No index on
-`updated_at`: the table is small and the cleanup runs hourly. Migration 1.0.7 filled `updated_at` of the
+`updated_at`: the table holds only the tracks of the last retention (48h by default) and the cleanup
+runs hourly. Migration 1.0.7 filled `updated_at` of the
 rows that already existed from `last_seen_at` and dropped `idx_object_tracks_lastseen (last_seen_at)`,
 which only the old cleanup by `last_seen_at` used.
 

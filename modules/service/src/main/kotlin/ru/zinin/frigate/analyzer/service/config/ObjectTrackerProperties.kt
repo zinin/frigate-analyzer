@@ -17,7 +17,15 @@ data class ObjectTrackerProperties(
     @field:DecimalMin("0.0") @field:DecimalMax("1.0")
     val confidenceFloor: Float = 0.3f,
     val cleanupIntervalMs: Long = 3_600_000,
-    val cleanupRetention: Duration = Duration.ofHours(1),
+    /**
+     * How long a track outlives its last insert or match, in server time (`updated_at`).
+     *
+     * Two days by default: the window the watcher indexes (`WATCH_PERIOD` P1D, today and yesterday,
+     * UTC), so a recording that arrives that late still finds the tracks of the recordings processed
+     * around its time. Matching stays bounded by [ttl] in recording time; a longer retention only
+     * keeps more rows.
+     */
+    val cleanupRetention: Duration = Duration.ofHours(48),
     /**
      * A matched track whose previous `lastSeenAt` is further behind the current recording than this
      * counts as a REAPPEARANCE and notifies, even though it reuses the existing track row.

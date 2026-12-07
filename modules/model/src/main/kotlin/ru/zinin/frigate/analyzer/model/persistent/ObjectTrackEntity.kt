@@ -32,7 +32,8 @@ data class ObjectTrackEntity(
     var lastRecordingId: UUID? = null,
     /**
      * Server time of the last insert or match — unlike [lastSeenAt], which is a recording time.
-     * Cleanup goes by it, so the tracks of a backlog processed hours late live while it is drained.
+     * Cleanup goes by it, so a track lives for the cleanup retention (48h by default) after its last
+     * insert or match, however late its recordings are processed.
      * No Kotlin default: a forgotten value must fail to compile. The column's DEFAULT now() serves
      * only the application version before 1.0.7, which does not know the column (a deploy in
      * progress, a rollback of the image); this code always sets it.
