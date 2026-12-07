@@ -352,7 +352,7 @@ Settings under `application.notifications` in `application.yaml`. Object tracker
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `NOTIFICATIONS_TRACK_TTL` | 30m | Track stays "active" this long after last detection. Match → updateLastSeen → no spam. A recording matches a track whose sightings `[first, last]` come within TTL of it on either side, so a backlog drained newest-first keeps extending one track instead of starting a new one — and a new notification — every TTL of recording time. |
+| `NOTIFICATIONS_TRACK_TTL` | 30m | Track stays "active" this long after last detection. Match → updateLastSeen → no spam. A recording matches a track whose sightings `[first, last]` come within TTL of it on either side, so a backlog drained newest-first keeps extending one track instead of starting a new one — and a new notification — every TTL of recording time. The track's box is still the one of its newest sighting, so in such a backlog an older recording is compared with where the object ended up: an object that moves across several recordings can start a second track and send a second, late notification. Left so on purpose until real late batches show it matters; the fixes weighed were a second box for the earliest sighting and draining late recordings oldest-first. |
 | `NOTIFICATIONS_TRACK_IOU_THRESHOLD` | 0.3 | IoU threshold for cross-recording matching of (class, bbox). |
 | `NOTIFICATIONS_TRACK_INNER_IOU` | 0.5 | IoU threshold for clustering same-class detections within one recording. |
 | `NOTIFICATIONS_TRACK_CONFIDENCE_FLOOR` | 0.3 | Ignore low-confidence detections before clustering/tracking. |
