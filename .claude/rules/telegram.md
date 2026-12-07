@@ -119,6 +119,14 @@ recovery alerts are not rich: they stay plain `SimpleTextNotificationTask` text.
 `<img src="tg://photo?id=fN"/>` and `InputRichMessageMedia.id` must carry the same string
 (`RichNotificationRenderer.mediaId`), or Telegram rejects the message.
 
+The late heading is decided by `TelegramNotificationSender` when the queue picks a recipient's task
+up, once per task: `RecordingNotificationData.recordedAt` (set at enqueue, together with
+`recordedAtTime` — `HH:mm` in the recipient's zone) is compared with the injected `Clock`, and an age
+strictly above `NOTIFICATIONS_LATE_THRESHOLD` (`NotificationLateProperties`, service module; `0`
+disables) yields a `LateMark` whose age is formatted by `SignalLossMessageFormatter.formatDuration`.
+The marked data goes both into the initial render and into `EditTarget`, so the description edit
+re-renders the same heading and never recomputes it; send retries do not recompute it either.
+
 Trust boundary: only the three bundle values that *are* markup go in raw — the two
 `ai.description.placeholder.*` keys and `ai.description.fallback.unavailable` carry `<i>…</i>`, and
 escaping would show the tags. The other ten i18n values (the two titles, the seven table labels, the

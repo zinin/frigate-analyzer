@@ -144,6 +144,7 @@ All settings use environment variables with sensible defaults. Key variables:
 | `TELEGRAM_ENABLED` | `true` | Enable/disable the bot |
 | `TELEGRAM_PROXY_HOST` | *(empty)* | SOCKS5 proxy host (if needed) |
 | `TELEGRAM_PROXY_PORT` | `1080` | SOCKS5 proxy port |
+| `NOTIFICATIONS_LATE_THRESHOLD` | `PT10M` | A notification for a recording older than this when it is sent gets the "⏰ Late: recorded at 12:45, 2 h 5 min ago" heading; `0` turns the mark off |
 
 ### Detection
 
@@ -413,6 +414,8 @@ When objects are detected in a recording, the bot sends a notification with:
 - Inline "Original" / "Annotated" buttons for instant quick-export (±1 min around the recording)
 
 If AI description is enabled, the message first carries placeholders; once the description provider responds, the short description paragraph and a collapsible detailed description (`<details>`) are edited into the same message.
+
+A recording that reaches Telegram more than `NOTIFICATIONS_LATE_THRESHOLD` (10 minutes by default) after it was recorded — a backlog after a restart, a slow detector, recordings copied into the Frigate tree afterwards — goes out with the heading "⏰ Late: recorded at 12:45, 2 h 5 min ago" instead of the usual one, so it is not mistaken for something happening now.
 
 ### Signal-loss alerts
 

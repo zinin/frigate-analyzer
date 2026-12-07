@@ -42,11 +42,17 @@ import org.springframework.beans.factory.ObjectProvider
 import org.springframework.context.support.ReloadableResourceBundleMessageSource
 import ru.zinin.frigate.analyzer.ai.description.api.DescriptionResult
 import ru.zinin.frigate.analyzer.model.dto.VisualizedFrameData
+import ru.zinin.frigate.analyzer.service.config.NotificationLateProperties
 import ru.zinin.frigate.analyzer.telegram.bot.handler.quickexport.QuickExportHandler
 import ru.zinin.frigate.analyzer.telegram.i18n.MessageResolver
 import ru.zinin.frigate.analyzer.telegram.service.impl.RichNotificationRenderer
+import ru.zinin.frigate.analyzer.telegram.service.impl.SignalLossMessageFormatter
 import ru.zinin.frigate.analyzer.telegram.service.model.RecordingNotificationData
 import java.io.IOException
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.Locale
 import java.util.UUID
 import kotlin.test.assertContains
@@ -72,7 +78,11 @@ class TelegramNotificationSenderTest {
     private val renderer = RichNotificationRenderer(msg)
     private val quickExportHandler = mockk<QuickExportHandler>()
     private val runnerProvider = mockk<ObjectProvider<DescriptionEditJobRunner>>()
-    private val sender = TelegramNotificationSender(bot, quickExportHandler, renderer, runnerProvider)
+    private val now = Instant.parse("2026-12-07T11:00:00Z")
+    private val clock = Clock.fixed(now, ZoneOffset.UTC)
+    private val durations = SignalLossMessageFormatter(msg)
+    private val sender =
+        TelegramNotificationSender(bot, quickExportHandler, renderer, runnerProvider, clock, NotificationLateProperties(), durations)
 
     // Раннер строится внутри runTest, чтобы его диспетчер делил планировщик с тестом.
     private lateinit var runner: DescriptionEditJobRunner
@@ -108,16 +118,20 @@ class TelegramNotificationSenderTest {
         every { runnerProvider.getIfAvailable() } returns runner
     }
 
-    private fun data() =
-        RecordingNotificationData(
-            camId = "driveway",
-            fileName = "clip.mp4",
-            detectionsCount = 3,
-            analyzedFramesCount = 12,
-            analyzeTimeSeconds = 4,
-            recordTimestamp = "31 августа 2026 г., 21:15",
-            processTimestamp = "31 августа 2026 г., 21:20",
-        )
+    private fun data(
+        recordedAt: Instant? = null,
+        recordedAtTime: String? = null,
+    ) = RecordingNotificationData(
+        camId = "driveway",
+        fileName = "clip.mp4",
+        detectionsCount = 3,
+        analyzedFramesCount = 12,
+        analyzeTimeSeconds = 4,
+        recordTimestamp = "31 августа 2026 г., 21:15",
+        processTimestamp = "31 августа 2026 г., 21:20",
+        recordedAt = recordedAt,
+        recordedAtTime = recordedAtTime,
+    )
 
     private fun frames(count: Int) =
         (0 until count).map {
@@ -128,10 +142,11 @@ class TelegramNotificationSenderTest {
         frameCount: Int = 2,
         frameIds: SharedFrameIds = SharedFrameIds(),
         descriptionHandle: Deferred<Result<DescriptionResult>>? = null,
+        data: RecordingNotificationData = data(),
     ) = RecordingNotificationTask(
         id = UUID.randomUUID(),
         chatId = 12345L,
-        data = data(),
+        data = data,
         visualizedFrames = frames(frameCount),
         recordingId = recordingId,
         frameIds = frameIds,
@@ -607,5 +622,87 @@ class TelegramNotificationSenderTest {
             assertEquals("signal lost", request.text)
             val chatId = assertIs<ChatId>(request.chatId)
             assertEquals(12345L, chatId.chatId.long)
+        }
+
+    // --- late heading: decided when the queue picks the task up ---
+
+    /** Sends [task] through [sender] and returns the HTML of the one rich message it produced. */
+    private suspend fun sentHtml(
+        task: RecordingNotificationTask,
+        sender: TelegramNotificationSender = this.sender,
+    ): String {
+        val requests = mutableListOf<Request<*>>()
+        coEvery { bot.execute(capture(requests)) } returns richResult(count = 2)
+        sender.send(task)
+        return assertIs<SendRichMessage>(requests.single()).richMessage.html!!
+    }
+
+    @Test
+    fun `a recording older than the threshold goes out under the late heading`() =
+        runTest {
+            val html = sentHtml(createTask(data = data(recordedAt = now.minus(Duration.ofMinutes(125)), recordedAtTime = "12:45")))
+
+            assertContains(html, "<h2>⏰ Запоздало: запись от 12:45, 2 ч 5 мин назад</h2>")
+        }
+
+    @Test
+    fun `a recording exactly at the threshold keeps the usual heading`() =
+        runTest {
+            val html = sentHtml(createTask(data = data(recordedAt = now.minus(Duration.ofMinutes(10)), recordedAtTime = "10:50")))
+
+            assertContains(html, "Обработка записи завершена")
+            assertFalse(html.contains("Запоздало"), "the mark needs an age strictly above the threshold")
+        }
+
+    @Test
+    fun `a recording stamped in the future keeps the usual heading`() =
+        runTest {
+            // A camera or Frigate clock ahead of the server: a negative age is no lateness.
+            val html = sentHtml(createTask(data = data(recordedAt = now.plus(Duration.ofMinutes(1)), recordedAtTime = "11:01")))
+
+            assertContains(html, "Обработка записи завершена")
+            assertFalse(html.contains("Запоздало"))
+        }
+
+    @Test
+    fun `a zero threshold never marks a notification`() =
+        runTest {
+            val unmarked =
+                TelegramNotificationSender(
+                    bot,
+                    quickExportHandler,
+                    renderer,
+                    runnerProvider,
+                    clock,
+                    NotificationLateProperties(threshold = Duration.ZERO),
+                    durations,
+                )
+
+            val html =
+                sentHtml(createTask(data = data(recordedAt = now.minus(Duration.ofHours(5)), recordedAtTime = "06:00")), unmarked)
+
+            assertContains(html, "Обработка записи завершена")
+            assertFalse(html.contains("Запоздало"))
+        }
+
+    @Test
+    fun `the description edit keeps the late heading`() =
+        runTest {
+            enableDescriptionBeans()
+            val handle = CompletableDeferred<Result<DescriptionResult>>()
+            val requests = mutableListOf<Request<*>>()
+            coEvery { bot.execute(capture(requests)) } returns richResult(count = 2)
+
+            sender.send(
+                createTask(
+                    descriptionHandle = handle,
+                    data = data(recordedAt = now.minus(Duration.ofMinutes(125)), recordedAtTime = "12:45"),
+                ),
+            )
+            handle.complete(Result.success(DescriptionResult(short = "Человек у ворот", detailed = "Подробности")))
+            runner.lastLaunchedJobForTests()?.join()
+
+            val edit = assertIs<EditChatMessageText>(requests.last())
+            assertContains(edit.richMessage!!.html!!, "<h2>⏰ Запоздало: запись от 12:45, 2 ч 5 мин назад</h2>")
         }
 }

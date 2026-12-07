@@ -86,6 +86,10 @@ application:
       # recording timestamp rather than the wall clock — a backlog drained newest-first would
       # otherwise collapse into a single notification. PT0S (the default) disables the gate.
       reappear: ${NOTIFICATIONS_COOLDOWN_REAPPEAR:PT0S}
+    late:
+      # Notifications for recordings older than this when they are sent get the "⏰ Late"
+      # heading instead of the usual one. 0 / PT0S turns the mark off.
+      threshold: ${NOTIFICATIONS_LATE_THRESHOLD:PT10M}
     tracker:
       ttl: ${NOTIFICATIONS_TRACK_TTL:PT30M}
       iou-threshold: ${NOTIFICATIONS_TRACK_IOU_THRESHOLD:0.3}

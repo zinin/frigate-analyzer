@@ -23,10 +23,16 @@ import org.springframework.beans.factory.ObjectProvider
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.stereotype.Component
 import ru.zinin.frigate.analyzer.model.dto.VisualizedFrameData
+import ru.zinin.frigate.analyzer.service.config.NotificationLateProperties
 import ru.zinin.frigate.analyzer.telegram.bot.handler.quickexport.QuickExportHandler
 import ru.zinin.frigate.analyzer.telegram.helper.RetryHelper
 import ru.zinin.frigate.analyzer.telegram.service.impl.RichNotificationRenderer
+import ru.zinin.frigate.analyzer.telegram.service.impl.SignalLossMessageFormatter
 import ru.zinin.frigate.analyzer.telegram.service.model.DescriptionState
+import ru.zinin.frigate.analyzer.telegram.service.model.LateMark
+import ru.zinin.frigate.analyzer.telegram.service.model.RecordingNotificationData
+import java.time.Clock
+import java.time.Duration
 
 private val logger = KotlinLogging.logger {}
 
@@ -38,6 +44,10 @@ class TelegramNotificationSender(
     private val renderer: RichNotificationRenderer,
     // ObjectProvider — бин правок существует только при application.ai.description.enabled=true.
     private val editJobRunner: ObjectProvider<DescriptionEditJobRunner>,
+    private val clock: Clock,
+    private val lateProperties: NotificationLateProperties,
+    // Общий форматтер длительностей бота — им же пишет длительности StatusMessageFormatter.
+    private val durationFormatter: SignalLossMessageFormatter,
 ) {
     /**
      * Dispatches a notification to a single recipient. Two branches:
@@ -67,9 +77,29 @@ class TelegramNotificationSender(
         }
     }
 
+    /**
+     * Пометка о запоздании: запись старше порога в момент, когда очередь взяла задачу. `null` — пометка
+     * выключена (`NOTIFICATIONS_LATE_THRESHOLD=0`), времени записи нет или возраст не больше порога, в
+     * том числе отрицательный: часы камеры или Frigate впереди часов сервера — это не опоздание.
+     */
+    internal fun lateMark(
+        data: RecordingNotificationData,
+        language: String,
+    ): LateMark? {
+        if (!lateProperties.enabled) return null
+        val recordedAt = data.recordedAt ?: return null
+        val time = data.recordedAtTime ?: return null
+        val age = Duration.between(recordedAt, clock.instant())
+        if (age <= lateProperties.threshold) return null
+        return LateMark(time = time, age = durationFormatter.formatDuration(age, language))
+    }
+
     private suspend fun sendRecording(task: RecordingNotificationTask) {
         val chatIdObj = ChatId(RawChatId(task.chatId))
         val lang = task.language ?: "en"
+        // Опоздание меряется здесь и один раз: и первичная отправка, и правка описанием рисуют сообщение
+        // из этих данных, а повторы отправки внутри retryBounded его не пересчитывают.
+        val data = task.data.copy(late = lateMark(task.data, lang))
         val exportKeyboard = quickExportHandler.createExportKeyboard(task.recordingId, lang)
         val frames = task.visualizedFrames.take(RichNotificationRenderer.MAX_MEDIA)
         if (frames.size < task.visualizedFrames.size) {
@@ -87,7 +117,7 @@ class TelegramNotificationSender(
         val editRunner = editJobRunner.getIfAvailable()
         val describing = task.descriptionHandle != null && frames.isNotEmpty() && editRunner != null
         val state = if (describing) DescriptionState.Pending else DescriptionState.Absent
-        val html = renderer.render(task.data, state, frames.size, lang)
+        val html = renderer.render(data, state, frames.size, lang)
 
         val sent = sendRich(chatIdObj, task, frames, html, exportKeyboard)
         val extracted =
@@ -145,7 +175,7 @@ class TelegramNotificationSender(
             EditTarget(
                 chatId = chatIdObj,
                 messageId = sent.messageId,
-                data = task.data,
+                data = data,
                 fileIds = editIds,
                 // Не запомненная клавиатура, а запрос актуальной в момент правки: к тому времени
                 // пользователь мог запустить экспорт, и на сообщении висит «Отмена».

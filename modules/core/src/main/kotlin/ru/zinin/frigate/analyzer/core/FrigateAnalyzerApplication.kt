@@ -18,6 +18,7 @@ import ru.zinin.frigate.analyzer.core.config.properties.RecordsWatcherProperties
 import ru.zinin.frigate.analyzer.core.config.properties.SignalLossProperties
 import ru.zinin.frigate.analyzer.core.config.properties.StoryboardProperties
 import ru.zinin.frigate.analyzer.service.config.NotificationCooldownProperties
+import ru.zinin.frigate.analyzer.service.config.NotificationLateProperties
 import ru.zinin.frigate.analyzer.service.config.ObjectTrackerProperties
 
 private val logger = KotlinLogging.logger {}
@@ -37,6 +38,7 @@ private val logger = KotlinLogging.logger {}
     StoryboardProperties::class,
     ObjectTrackerProperties::class,
     NotificationCooldownProperties::class,
+    NotificationLateProperties::class,
 )
 @EnableR2dbcRepositories(basePackages = ["ru.zinin.frigate.analyzer.service.repository", "ru.zinin.frigate.analyzer.telegram.repository"])
 class FrigateAnalyzerApplication : CommandLineRunner {
