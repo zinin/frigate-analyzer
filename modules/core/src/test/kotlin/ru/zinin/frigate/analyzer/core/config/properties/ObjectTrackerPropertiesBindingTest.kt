@@ -14,7 +14,8 @@ import java.time.Duration
  * it replaced only followed that one variable and silently fell back to PT30M otherwise — enabling
  * reappearance detection with a threshold nobody configured. `reappear-classes` is pinned for the
  * same class of mistake: it must arrive empty when unset, since a non-empty default would silence
- * reappearances nobody asked to silence.
+ * reappearances nobody asked to silence. `cleanup-retention` is pinned at the two days the watcher
+ * indexes.
  */
 class ObjectTrackerPropertiesBindingTest {
     @Test
@@ -23,6 +24,16 @@ class ObjectTrackerPropertiesBindingTest {
 
         assertThat(props.ttl).isEqualTo(Duration.ofMinutes(30))
         assertThat(props.reappearGap).isEqualTo(props.ttl)
+    }
+
+    @Test
+    fun `with nothing set, cleanup-retention keeps a track for the whole watch period`() {
+        // WATCH_PERIOD (P1D by default) indexes recordings dated today and yesterday, UTC: up to two
+        // days old. A recording that arrives that late must still find the tracks of the recordings
+        // processed around its time, or an object that was in view all along is announced again.
+        // The class default backs the yaml one for code that builds the properties itself.
+        assertThat(bind().cleanupRetention).isEqualTo(Duration.ofHours(48))
+        assertThat(ObjectTrackerProperties().cleanupRetention).isEqualTo(Duration.ofHours(48))
     }
 
     @Test

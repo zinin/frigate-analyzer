@@ -116,6 +116,21 @@ class RecordingEntityRepositoryTest : IntegrationTestBase() {
         }
     }
 
+    @Test
+    fun `findExistingFilePaths returns only the paths that have a recording`() {
+        runBlocking {
+            repository.save(createRecordingEntity(filePath = "/recordings/cam1/00.05.mp4"))
+            repository.save(createRecordingEntity(filePath = "/recordings/cam1/00.15.mp4"))
+
+            val found =
+                repository.findExistingFilePaths(
+                    arrayOf("/recordings/cam1/00.05.mp4", "/recordings/cam1/00.15.mp4", "/recordings/cam1/00.25.mp4"),
+                )
+
+            assertEquals(setOf("/recordings/cam1/00.05.mp4", "/recordings/cam1/00.15.mp4"), found.toSet())
+        }
+    }
+
     // endregion
 
     // region findUnprocessedForUpdate

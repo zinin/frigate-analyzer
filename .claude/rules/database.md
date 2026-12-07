@@ -75,14 +75,21 @@ Migrations location: `docker/liquibase/migration/`
 | Column | Type | Purpose |
 |--------|------|---------|
 | id | UUID | Primary key |
-| creation_timestamp | TIMESTAMPTZ | First time this track was seen |
+| creation_timestamp | TIMESTAMPTZ | Earliest recording timestamp the track was seen at; moved back (`LEAST`) when an older recording matches, as in a backlog drained newest-first. `findActive` matches a recording at `t` to a track whose span `[creation_timestamp, last_seen_at]` comes within TTL of `t` on either side |
 | cam_id | VARCHAR(255) | Camera identifier |
 | class_name | VARCHAR(255) | YOLO class |
 | bbox_x1, bbox_y1, bbox_x2, bbox_y2 | REAL | Representative bbox of latest match |
 | last_seen_at | TIMESTAMPTZ | Last match timestamp (updated via GREATEST) |
 | last_recording_id | UUID NULL | FK → recordings (ON DELETE SET NULL) |
+| updated_at | TIMESTAMPTZ NOT NULL DEFAULT now() | Server time of the last insert or match (migration 1.0.7); cleanup goes by it. The default serves only an application version that predates the column (a deploy in progress, a rollback of the image); the application always sets it |
 
-Index: `idx_object_tracks_cam_lastseen (cam_id, last_seen_at DESC)`. Cleanup via `ObjectTracksCleanupTask`.
+Index: `idx_object_tracks_cam_lastseen (cam_id, last_seen_at DESC)`. Cleanup via `ObjectTracksCleanupTask`,
+by `updated_at` — not by `last_seen_at`, which is a recording time: a backlog processed hours late
+would otherwise lose its tracks at the next hourly cleanup while it is still being drained. No index on
+`updated_at`: the table holds only the tracks of the last retention (48h by default) and the cleanup
+runs hourly. Migration 1.0.7 filled `updated_at` of the
+rows that already existed from `last_seen_at` and dropped `idx_object_tracks_lastseen (last_seen_at)`,
+which only the old cleanup by `last_seen_at` used.
 
 ### notification_verdicts
 
@@ -186,7 +193,8 @@ stall into failures. Why and how: `docs/r2dbc-cancelled-transaction-leak.md`.
 without a transaction a cut-off read gives its connection back at once instead of holding it until
 the stalled database answers `BEGIN` and `ROLLBACK`. Open a transaction only for several statements
 that must agree, or for a write. `CancelledTransactionLeakTest` checks the 14 reads that used to
-carry one, listed there by name: add a new read made of one query to that list.
+carry one and the reads made of one query added since, listed there by name: add a new one to that
+list.
 
 ## Patterns
 

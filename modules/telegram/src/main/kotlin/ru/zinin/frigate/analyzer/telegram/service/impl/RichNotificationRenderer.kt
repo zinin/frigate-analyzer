@@ -20,7 +20,9 @@ import ru.zinin.frigate.analyzer.telegram.service.model.RecordingNotificationDat
  * и заголовок раскрывашки разметкой не являются никогда, поэтому идут через [msgText] и правка
  * `.properties` (`R&D camera`, `Кадров < 10`) не может отправить в Telegram битый HTML: отказ был бы
  * детерминированным, а первичная отправка ретраится бесконечно и держит единственного потребителя
- * очереди. Поля [RecordingNotificationData] и оба текста модели — чужой ввод, экранируются всегда.
+ * очереди. Заголовок запоздавшего уведомления тоже не разметка: он экранируется целиком, после
+ * подстановки значений пометки. Поля [RecordingNotificationData] и оба текста модели — чужой ввод,
+ * экранируются всегда.
  */
 @Component
 class RichNotificationRenderer(
@@ -40,7 +42,7 @@ class RichNotificationRenderer(
     ): String {
         val head =
             buildString {
-                append("<h2>").append(msgText(KEY_TITLE, language)).append("</h2>")
+                append("<h2>").append(title(data, language)).append("</h2>")
                 append("<table bordered striped compact>")
                 row(KEY_LABEL_CAMERA, trimRaw(data.camId, MAX_HEAD_FIELD_LENGTH), language)
                 row(KEY_LABEL_FILE, trimRaw(data.fileName, MAX_HEAD_FIELD_LENGTH), language)
@@ -71,6 +73,19 @@ class RichNotificationRenderer(
                 DescriptionState.Absent, DescriptionState.Failed -> return head
             }
         return head + open + detailed + DETAILS_CLOSE
+    }
+
+    /**
+     * Обычный заголовок или заголовок запоздавшего уведомления. Второй — строка бандла с подставленными
+     * значениями [ru.zinin.frigate.analyzer.telegram.service.model.LateMark]; разметкой она не бывает,
+     * поэтому экранируется целиком, вместе с подстановками.
+     */
+    private fun title(
+        data: RecordingNotificationData,
+        language: String,
+    ): String {
+        val late = data.late ?: return msgText(KEY_TITLE, language)
+        return escapeTelegramHtml(msg.get(KEY_TITLE_LATE, language, late.time, late.age))
     }
 
     private fun StringBuilder.row(
@@ -211,6 +226,7 @@ class RichNotificationRenderer(
         private const val DETAILS_CLOSE = "</details>"
 
         private const val KEY_TITLE = "notification.recording.title"
+        private const val KEY_TITLE_LATE = "notification.recording.title.late"
         private const val KEY_LABEL_CAMERA = "notification.recording.label.camera"
         private const val KEY_LABEL_FILE = "notification.recording.label.file"
         private const val KEY_LABEL_DETECTIONS = "notification.recording.label.detections"

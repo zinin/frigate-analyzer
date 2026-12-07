@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-5.0.xsd">
+    <changeSet author="zinin" id="20261207-01-object-tracks-updated-at">
+        <comment>Server time of the last insert or match of a track; cleanup goes by it instead of the recording time in last_seen_at</comment>
+        <sql>
+            ALTER TABLE object_tracks ADD COLUMN updated_at TIMESTAMPTZ;
+            UPDATE object_tracks SET updated_at = last_seen_at;
+            ALTER TABLE object_tracks ALTER COLUMN updated_at SET NOT NULL;
+        </sql>
+        <rollback>
+            ALTER TABLE object_tracks DROP COLUMN IF EXISTS updated_at;
+        </rollback>
+    </changeSet>
+
+    <changeSet author="zinin" id="20261207-02-object-tracks-updated-at-default">
+        <comment>Server time for an insert that does not name updated_at: the application version before 1.0.7 does not know the column, during a deploy and after a rollback of the image</comment>
+        <sql>
+            ALTER TABLE object_tracks ALTER COLUMN updated_at SET DEFAULT now();
+        </sql>
+        <rollback>
+            ALTER TABLE object_tracks ALTER COLUMN updated_at DROP DEFAULT;
+        </rollback>
+    </changeSet>
+
+    <changeSet author="zinin" id="20261207-03-drop-object-tracks-lastseen-index">
+        <comment>The cleanup goes by updated_at now and findActive uses idx_object_tracks_cam_lastseen: nothing reads idx_object_tracks_lastseen any more</comment>
+        <sql>
+            DROP INDEX IF EXISTS idx_object_tracks_lastseen;
+        </sql>
+        <rollback>
+            CREATE INDEX idx_object_tracks_lastseen ON object_tracks (last_seen_at);
+        </rollback>
+    </changeSet>
+</databaseChangeLog>

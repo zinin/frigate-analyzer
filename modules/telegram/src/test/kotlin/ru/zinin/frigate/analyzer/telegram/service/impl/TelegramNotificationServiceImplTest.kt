@@ -32,6 +32,7 @@ import java.time.ZoneId
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -500,5 +501,25 @@ class TelegramNotificationServiceImplTest {
 
             assertEquals(0, invocations)
             coVerify(exactly = 0) { notificationQueue.enqueue(any()) }
+        }
+
+    @Test
+    fun `task data carries the recording time in the recipient's zone`() =
+        runTest {
+            val recording = createRecording().copy(recordTimestamp = Instant.parse("2026-12-07T09:45:30Z"))
+            val visualizedFrames =
+                listOf(VisualizedFrameData(frameIndex = 0, visualizedBytes = byteArrayOf(1), detectionsCount = 1))
+            val taskSlot = slot<RecordingNotificationTask>()
+            coEvery { uuidGeneratorHelper.generateV1() } returns taskId
+            coEvery { userService.getAuthorizedUsersWithZones() } returns
+                listOf(UserZoneInfo(chatId = chatId, zone = ZoneId.of("Europe/Moscow"), language = "ru"))
+            coEvery { notificationQueue.enqueue(capture(taskSlot)) } returns Unit
+
+            service.sendRecordingNotification(recording, visualizedFrames)
+
+            // 09:45:30 UTC is 12:45 in Moscow (UTC+3).
+            assertEquals(Instant.parse("2026-12-07T09:45:30Z"), taskSlot.captured.data.recordedAt)
+            assertEquals("12:45", taskSlot.captured.data.recordedAtTime)
+            assertNull(taskSlot.captured.data.late, "the mark is decided when the queue sends, not at enqueue")
         }
 }

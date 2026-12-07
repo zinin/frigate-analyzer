@@ -110,7 +110,7 @@ recovery alerts are not rich: they stay plain `SimpleTextNotificationTask` text.
 
 | Block | Built from |
 |---|---|
-| `<h2>` heading + `<table bordered striped compact>` | `RecordingNotificationData`, i18n keys `notification.recording.*` |
+| `<h2>` heading + `<table bordered striped compact>` | `RecordingNotificationData`, i18n keys `notification.recording.*`; when `RecordingNotificationData.late` is set, the heading is `notification.recording.title.late` instead of the title (`{0}` the recording time, `{1}` its age) |
 | `<p>` short description | `DescriptionState` — placeholder, model text or fallback; omitted when `Absent` |
 | frames | one frame → a bare `<img>`, two or more → `<tg-collage>`; capped at `MAX_MEDIA = 50`, which is also the `@Max` of `LOCAL_VIZ_MAX_FRAMES` (default 10; three frames is the most ever rendered live) |
 | `<details>` detailed description | omitted when `Absent` **and when `Failed`** (the `<p>` already carries the reason); the model text is trimmed to whatever is left of `MAX_LENGTH = 32768` |
@@ -119,11 +119,20 @@ recovery alerts are not rich: they stay plain `SimpleTextNotificationTask` text.
 `<img src="tg://photo?id=fN"/>` and `InputRichMessageMedia.id` must carry the same string
 (`RichNotificationRenderer.mediaId`), or Telegram rejects the message.
 
+The late heading is decided by `TelegramNotificationSender` when the queue picks a recipient's task
+up, once per task: `RecordingNotificationData.recordedAt` (set at enqueue, together with
+`recordedAtTime` — `HH:mm` in the recipient's zone) is compared with the injected `Clock`, and an age
+strictly above `NOTIFICATIONS_LATE_THRESHOLD` (`NotificationLateProperties`, service module; `0`
+disables) yields a `LateMark` whose age is formatted by `SignalLossMessageFormatter.formatDuration`.
+The marked data goes both into the initial render and into `EditTarget`, so the description edit
+re-renders the same heading and never recomputes it; send retries do not recompute it either.
+
 Trust boundary: only the three bundle values that *are* markup go in raw — the two
 `ai.description.placeholder.*` keys and `ai.description.fallback.unavailable` carry `<i>…</i>`, and
-escaping would show the tags. The other nine i18n values (title, the seven table labels, the
-`<details>` summary) go through `msgText` and are escaped, as is everything that came from outside —
-`RecordingNotificationData` fields and both model texts. The three raw values are guarded by nothing
+escaping would show the tags. The other ten i18n values (the two titles, the seven table labels, the
+`<details>` summary) are escaped — through `msgText`, or, for the late title, with
+`escapeTelegramHtml` after the `LateMark` values are filled in — as is everything that came from
+outside: `RecordingNotificationData` fields and both model texts. The three raw values are guarded by nothing
 but this paragraph: a malformed one is a deterministic 400 on the initial send, i.e. the queue stall
 above.
 

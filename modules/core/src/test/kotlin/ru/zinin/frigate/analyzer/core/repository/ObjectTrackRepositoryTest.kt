@@ -1,12 +1,16 @@
 package ru.zinin.frigate.analyzer.core.repository
 
+import kotlinx.coroutines.reactor.awaitSingleOrNull
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.r2dbc.core.DatabaseClient
 import org.springframework.test.context.junit.jupiter.SpringExtension
 import ru.zinin.frigate.analyzer.core.IntegrationTestBase
 import ru.zinin.frigate.analyzer.model.persistent.ObjectTrackEntity
@@ -27,6 +31,9 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
     @Autowired
     private lateinit var recordingRepository: RecordingEntityRepository
 
+    @Autowired
+    private lateinit var databaseClient: DatabaseClient
+
     private val baseTime = Instant.parse("2026-04-27T12:00:00Z")
 
     @BeforeEach
@@ -38,8 +45,9 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
     }
 
     @Test
-    fun `findActive filters by camera and bounded last seen timestamp window`() {
+    fun `findActive filters by camera and the ttl window around a single sighting`() {
         runBlocking {
+            // Every track here is seen once (creationTimestamp == lastSeenAt): the window is the old one around that sighting. Spans are covered by the tests below.
             val activeFront = track(camId = "front", lastSeenAt = baseTime)
             val nearFutureFront = track(camId = "front", lastSeenAt = baseTime.plusSeconds(60))
             val farFutureFront = track(camId = "front", lastSeenAt = baseTime.plusSeconds(300))
@@ -73,6 +81,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
                     y2 = 21f,
                     lastSeenAt = baseTime,
                     lastRecordingId = recording.id!!,
+                    updatedAt = baseTime,
                 )
 
             val actual = repository.findById(track.id!!)
@@ -115,6 +124,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
                     y2 = 21f,
                     lastSeenAt = baseTime.minusSeconds(60),
                     lastRecordingId = olderRecording.id!!,
+                    updatedAt = baseTime,
                 )
 
             val actual = repository.findById(existing.id!!)
@@ -143,6 +153,139 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
         }
     }
 
+    @Test
+    fun `updateOnMatch stamps updated_at`() {
+        runBlocking {
+            val recording = recording(baseTime)
+            recordingRepository.save(recording)
+            val track = repository.save(track(lastSeenAt = baseTime.minusSeconds(60), updatedAt = baseTime.minusSeconds(3600)))
+
+            repository.updateOnMatch(
+                id = track.id!!,
+                x1 = 0f,
+                y1 = 0f,
+                x2 = 1f,
+                y2 = 1f,
+                lastSeenAt = baseTime,
+                lastRecordingId = recording.id!!,
+                updatedAt = baseTime.plusSeconds(5),
+            )
+
+            assertEquals(baseTime.plusSeconds(5), repository.findById(track.id!!)!!.updatedAt)
+        }
+    }
+
+    @Test
+    fun `deleteExpired goes by updated_at, not by last_seen_at`() {
+        runBlocking {
+            // A backlog recorded three hours ago but matched just now must survive; an idle track whose
+            // recording time is recent but which nothing touched for five minutes goes.
+            val lateBatch = repository.save(track(lastSeenAt = baseTime.minusSeconds(3 * 3600), updatedAt = baseTime))
+            val idle = repository.save(track(lastSeenAt = baseTime, updatedAt = baseTime.minusSeconds(300)))
+
+            val deleted = repository.deleteExpired(baseTime.minusSeconds(120))
+
+            assertEquals(1L, deleted)
+            assertNotNull(repository.findById(lateBatch.id!!))
+            assertNull(repository.findById(idle.id!!))
+        }
+    }
+
+    @Test
+    fun `findActive finds a track whose sightings span the recording`() {
+        runBlocking {
+            // Seen from ten minutes before to ten minutes after the recording: the last sighting is past
+            // the window's upper edge, yet the object was there all along.
+            val spanning =
+                repository.save(track(creationTimestamp = baseTime.minusSeconds(600), lastSeenAt = baseTime.plusSeconds(600)))
+
+            val result = repository.findActive("front", baseTime.minusSeconds(120), baseTime.plusSeconds(120))
+
+            assertEquals(listOf(spanning.id), result.map { it.id })
+        }
+    }
+
+    @Test
+    fun `findActive skips a track first seen more than ttl after the recording`() {
+        runBlocking {
+            repository.save(track(creationTimestamp = baseTime.plusSeconds(300), lastSeenAt = baseTime.plusSeconds(900)))
+
+            val result = repository.findActive("front", baseTime.minusSeconds(120), baseTime.plusSeconds(120))
+
+            assertTrue(result.isEmpty(), "a gap longer than ttl before the first sighting still separates two objects")
+        }
+    }
+
+    @Test
+    fun `updateOnMatch moves the first sighting back for an older recording`() {
+        runBlocking {
+            val olderRecording = recording(baseTime.minusSeconds(60))
+            recordingRepository.save(olderRecording)
+            val track = repository.save(track(creationTimestamp = baseTime, lastSeenAt = baseTime))
+
+            repository.updateOnMatch(
+                id = track.id!!,
+                x1 = 0f,
+                y1 = 0f,
+                x2 = 1f,
+                y2 = 1f,
+                lastSeenAt = baseTime.minusSeconds(60),
+                lastRecordingId = olderRecording.id!!,
+                updatedAt = baseTime.plusSeconds(5),
+            )
+
+            val actual = repository.findById(track.id!!)!!
+            assertEquals(baseTime.minusSeconds(60), actual.creationTimestamp)
+            assertEquals(baseTime, actual.lastSeenAt)
+            assertEquals(baseTime.plusSeconds(5), actual.updatedAt)
+        }
+    }
+
+    @Test
+    fun `updateOnMatch keeps the first sighting for a newer recording`() {
+        runBlocking {
+            val recording = recording(baseTime)
+            recordingRepository.save(recording)
+            val track = repository.save(track(creationTimestamp = baseTime.minusSeconds(60), lastSeenAt = baseTime.minusSeconds(60)))
+
+            repository.updateOnMatch(
+                id = track.id!!,
+                x1 = 0f,
+                y1 = 0f,
+                x2 = 1f,
+                y2 = 1f,
+                lastSeenAt = baseTime,
+                lastRecordingId = recording.id!!,
+                updatedAt = baseTime,
+            )
+
+            val actual = repository.findById(track.id!!)!!
+            assertEquals(baseTime.minusSeconds(60), actual.creationTimestamp)
+            assertEquals(baseTime, actual.lastSeenAt)
+        }
+    }
+
+    @Test
+    fun `a track inserted without updated_at, as the previous version does, gets the database time`() {
+        runBlocking {
+            val id = UUID.randomUUID()
+
+            databaseClient
+                .sql(
+                    "INSERT INTO object_tracks " +
+                        "(id, creation_timestamp, cam_id, class_name, bbox_x1, bbox_y1, bbox_x2, bbox_y2, last_seen_at) " +
+                        "VALUES (:id, :ts, 'front', 'car', 0, 0, 1, 1, :ts)",
+                ).bind("id", id)
+                .bind("ts", baseTime)
+                .then()
+                .awaitSingleOrNull()
+
+            val actual = repository.findById(id)
+            assertNotNull(actual)
+            assertNotNull(actual!!.updatedAt)
+        }
+    }
+
     private fun track(
         id: UUID = UUID.randomUUID(),
         camId: String = "front",
@@ -153,10 +296,12 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
         bboxY2: Float = 1f,
         lastSeenAt: Instant = baseTime,
         lastRecordingId: UUID? = null,
+        updatedAt: Instant = lastSeenAt,
+        creationTimestamp: Instant = lastSeenAt,
     ): ObjectTrackEntity =
         ObjectTrackEntity(
             id = id,
-            creationTimestamp = lastSeenAt,
+            creationTimestamp = creationTimestamp,
             camId = camId,
             className = className,
             bboxX1 = bboxX1,
@@ -165,6 +310,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
             bboxY2 = bboxY2,
             lastSeenAt = lastSeenAt,
             lastRecordingId = lastRecordingId,
+            updatedAt = updatedAt,
         )
 
     private fun recording(recordTimestamp: Instant): RecordingEntity {

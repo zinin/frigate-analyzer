@@ -23,7 +23,7 @@ Settings under `application.records-watcher` in `application.yaml`.
 |----------|---------|---------|
 | `FRIGATE_RECORDS_FOLDER` | /mnt/data/frigate/recordings/ | Frigate recordings path |
 | `DISABLE_FIRST_SCAN` | true | The startup scan is an opt-in backfill (first install, index recovery); set to `false` to run it once. With it left at `true`, recordings written while the application was down are never indexed — see the downtime note below. |
-| `WATCH_PERIOD` | P1D | ISO-8601 duration, how far back to watch directories |
+| `WATCH_PERIOD` | P1D | ISO-8601 duration, how far back to watch directories. Files that appear late — copied in afterwards — are noticed only while their date is inside this window: a directory with an older date is skipped (`Skipping old directory`). |
 | `FIRST_SCAN_PERIOD` | = `WATCH_PERIOD`, truncated to whole days | ISO-8601 duration, how far back the startup scan indexes files. Whole days **in UTC** (Frigate names date directories by UTC): `P0D` = today only, `P1D` = today and yesterday; an explicitly set sub-day value is rejected at startup instead of being silently truncated. Defaults to `WATCH_PERIOD` and follows it from whichever source sets it — raising `WATCH_PERIOD` widens the startup backfill too, but only across a whole-day boundary. The inherited default is truncated through `toDays()`, so a `WATCH_PERIOD` of `PT36H` (which `watchCutoff` has always read as one day) yields `P1D` here rather than failing startup, widening neither window. Every indexed file becomes a `recordings` row and enters the detection pipeline — and `P1D` means today **and** yesterday, so at three cameras and 10-second segments (8 640 files per camera per day) that is ~52 000 files. Note the validation asymmetry: `WATCH_PERIOD` must stay ≥ `P1D`; "today only" is expressible only here. |
 | `WATCH_CLEANUP_INTERVAL` | PT1H | How often to clean up expired watch keys |
 
@@ -352,14 +352,15 @@ Settings under `application.notifications` in `application.yaml`. Object tracker
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `NOTIFICATIONS_TRACK_TTL` | 30m | Track stays "active" this long after last detection. Match → updateLastSeen → no spam. |
+| `NOTIFICATIONS_TRACK_TTL` | 30m | Track stays "active" this long after last detection. Match → updateLastSeen → no spam. A recording matches a track whose sightings `[first, last]` come within TTL of it on either side, so a backlog drained newest-first keeps extending one track instead of starting a new one — and a new notification — every TTL of recording time. The track's box is still the one of its newest sighting, so in such a backlog an older recording is compared with where the object ended up: an object that moves across several recordings can start a second track and send a second, late notification. Left so on purpose until real late batches show it matters; the fixes weighed were a second box for the earliest sighting and draining late recordings oldest-first. |
 | `NOTIFICATIONS_TRACK_IOU_THRESHOLD` | 0.3 | IoU threshold for cross-recording matching of (class, bbox). |
 | `NOTIFICATIONS_TRACK_INNER_IOU` | 0.5 | IoU threshold for clustering same-class detections within one recording. |
 | `NOTIFICATIONS_TRACK_CONFIDENCE_FLOOR` | 0.3 | Ignore low-confidence detections before clustering/tracking. |
 | `NOTIFICATIONS_TRACK_CLEANUP_INTERVAL_MS` | 3600000 | `@Scheduled` cleanup job period in milliseconds. |
-| `NOTIFICATIONS_TRACK_CLEANUP_RETENTION` | 1h | DELETE rows with `last_seen_at < now() - retention`. Larger than TTL. |
+| `NOTIFICATIONS_TRACK_CLEANUP_RETENTION` | 48h | DELETE rows with `updated_at < now() - retention`. `updated_at` is the server time of a track's last insert or match, not a recording time. The default covers the whole window the watcher indexes (`WATCH_PERIOD` P1D: today and yesterday, UTC), so a recording that arrives late — a backlog drained hours late, files copied in afterwards — still finds the tracks of the recordings processed around its time instead of announcing an object that was in view all along; raise it together with `WATCH_PERIOD`. Matching stays bounded by TTL in recording time, so a longer retention only keeps more rows. Must be >= TTL. |
 | `NOTIFICATIONS_TRACK_REAPPEAR_GAP` | = TTL | Matched track absent longer than this → notify as `REAPPEARED`. Must be > 0 and <= TTL; defaulting to TTL makes it a no-op (the comparison is strict, and TTL also bounds `findActive`). |
 | `NOTIFICATIONS_TRACK_REAPPEAR_CLASSES` | (empty) | Comma-separated classes allowed to notify as `REAPPEARED`. Empty = all classes (no-op). Matching is case-insensitive and trims; blank entries are ignored, but a list of nothing but blanks fails at binding. Does **not** affect `NEW_OBJECTS` — a class left out still notifies the first time it is seen. Unrelated to `DETECTION_FILTER_CLASSES`. |
+| `NOTIFICATIONS_LATE_THRESHOLD` | PT10M | Age (now − `recordTimestamp`) above which a recording notification gets the late heading (`notification.recording.title.late`: "⏰ Late: recorded at 12:45, 2 h 5 min ago") instead of the usual one. Measured when the Telegram queue picks the task up, once per recipient (`TelegramNotificationSender`); neither send retries nor the description edit re-measure it. The cause of the delay does not matter. `0` / `PT0S` turns it off, a negative value fails startup. |
 | `NOTIFICATIONS_COOLDOWN_REAPPEAR` | PT0S | Minimum distance between two `REAPPEARED` notifications for one camera; extra ones are suppressed with reason `COOLDOWN`. `PT0S` (default) disables it. Measured on `recordTimestamp`, so a backlog spanning more than the cooldown is not collapsed into a single notification. Does not gate `NEW_OBJECTS`, and never skips the tracker. The window is keyed by camera alone and is class-agnostic — any class that reaches `REAPPEARED` arms it for every class on that camera, so pair this with `NOTIFICATIONS_TRACK_REAPPEAR_CLASSES` unless a flickering bicycle muting a person's return is acceptable. |
 
 Two things about that row surprise operators the first time and are worth stating outright:
@@ -407,16 +408,16 @@ notification, in line with the tracker's fail-open bias. A separate, shorter int
 would trade these rare false positives for blind windows after every minor hiccup; revisit only if
 production shows the pattern.
 
-Raising TTL on its own will not start: `cleanup-retention >= ttl` is validated in
-`ObjectTrackerProperties.init` and defaults to 1h, so the container fails at binding time with a
-`cleanup-retention` message. (A `reappear-gap` message cannot appear in that scenario — the gap
-follows TTL by default; it fires only when `NOTIFICATIONS_TRACK_REAPPEAR_GAP` is explicitly set
-above TTL.) The three move together:
+Raising TTL above the retention will not start: `cleanup-retention >= ttl` is validated in
+`ObjectTrackerProperties.init`, so the container fails at binding time with a `cleanup-retention`
+message. With the 48h default that takes a TTL above 48h; raise the retention with it. (A
+`reappear-gap` message cannot appear in that scenario — the gap follows TTL by default; it fires only
+when `NOTIFICATIONS_TRACK_REAPPEAR_GAP` is explicitly set above TTL.) A long TTL and its gap move
+together:
 
 ```
 NOTIFICATIONS_TRACK_TTL=PT12H
 NOTIFICATIONS_TRACK_REAPPEAR_GAP=PT1H
-NOTIFICATIONS_TRACK_CLEANUP_RETENTION=PT48H
 ```
 
 Per-user toggles for recording detections and camera signal-loss alerts are stored in `telegram_users.notifications_recording_enabled` / `notifications_signal_enabled` (default `true`). Global toggles in `app_settings`: `notifications.recording.global_enabled`, `notifications.signal.global_enabled`. OWNER manages globals via `/notifications`.

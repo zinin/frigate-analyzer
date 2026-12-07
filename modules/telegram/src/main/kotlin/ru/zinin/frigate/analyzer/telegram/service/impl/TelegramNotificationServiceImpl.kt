@@ -149,6 +149,10 @@ class TelegramNotificationServiceImpl(
             analyzeTimeSeconds = recording.analyzeTime,
             recordTimestamp = recording.recordTimestamp.atZone(zone).format(formatter),
             processTimestamp = recording.processTimestamp?.atZone(zone)?.format(formatter) ?: "N/A",
+            // Опоздание меряет отправитель, когда очередь возьмёт задачу; здесь — только то, что
+            // ему для этого нужно и что знает лишь этот класс: пояс получателя.
+            recordedAt = recording.recordTimestamp,
+            recordedAtTime = recording.recordTimestamp.atZone(zone).format(RECORDED_AT_TIME),
         )
     }
 
@@ -279,5 +283,8 @@ class TelegramNotificationServiceImpl(
 
     private companion object {
         const val DEFAULT_OWNER_LANGUAGE: String = "en"
+
+        /** Время записи в заголовке запоздавшего уведомления; дата видна в таблице под ним. */
+        val RECORDED_AT_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     }
 }

@@ -117,7 +117,7 @@ All settings use environment variables with sensible defaults. Key variables:
 |----------|---------|-------------|
 | `FRIGATE_RECORDS_FOLDER` | `/mnt/data/frigate/recordings` | Path to Frigate recordings |
 | `DISABLE_FIRST_SCAN` | `true` | Startup scan is an opt-in backfill — set to `false` to run it once |
-| `WATCH_PERIOD` | `P1D` | ISO-8601 duration — how far back to watch for recordings |
+| `WATCH_PERIOD` | `P1D` | ISO-8601 duration — how far back to watch for recordings; recordings copied in later are noticed only while their date is inside this window |
 | `FIRST_SCAN_PERIOD` | = `WATCH_PERIOD`, truncated to whole days | ISO-8601 duration — how far back the startup backfill indexes files (whole days, UTC; `P0D` = today only) |
 | `FFMPEG_PATH` | `/usr/bin/ffmpeg` | Path to ffmpeg binary — used by exports and by the event storyboard of AI descriptions and the notification judge; without it every storyboard fails with a WARN, and descriptions and the judge work from the frames alone |
 | `FFPROBE_PATH` | `/usr/bin/ffprobe` | Path to ffprobe binary — reads the parameters of an export before it is re-encoded to fit the Telegram 50 MB limit, and the video durations the event storyboard needs; without it every storyboard fails with a WARN, and descriptions and the judge work from the frames alone |
@@ -144,6 +144,7 @@ All settings use environment variables with sensible defaults. Key variables:
 | `TELEGRAM_ENABLED` | `true` | Enable/disable the bot |
 | `TELEGRAM_PROXY_HOST` | *(empty)* | SOCKS5 proxy host (if needed) |
 | `TELEGRAM_PROXY_PORT` | `1080` | SOCKS5 proxy port |
+| `NOTIFICATIONS_LATE_THRESHOLD` | `PT10M` | A notification for a recording older than this when the queue takes it up for sending gets the "⏰ Late: recorded at 12:45, 2 h 5 min ago" heading; `0` turns the mark off |
 
 ### Detection
 
@@ -413,6 +414,8 @@ When objects are detected in a recording, the bot sends a notification with:
 - Inline "Original" / "Annotated" buttons for instant quick-export (±1 min around the recording)
 
 If AI description is enabled, the message first carries placeholders; once the description provider responds, the short description paragraph and a collapsible detailed description (`<details>`) are edited into the same message.
+
+A notification taken up for sending more than `NOTIFICATIONS_LATE_THRESHOLD` (10 minutes by default) after its recording was made — a backlog after a restart, a slow detector, recordings copied into the Frigate tree afterwards — goes out with the heading "⏰ Late: recorded at 12:45, 2 h 5 min ago" instead of the usual one, so it is not mistaken for something happening now.
 
 ### Signal-loss alerts
 

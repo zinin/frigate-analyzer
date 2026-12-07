@@ -114,6 +114,16 @@ class RecordingEntityServiceImplTest {
             assertEquals(null, service.findNextSegment("cam1", after, until))
         }
 
+    @Test
+    fun `findExistingFilePaths does not query for an empty list`() =
+        runTest {
+            // `IN ()` is not valid SQL: a directory holding no recordings must not reach the database.
+            val found = service.findExistingFilePaths(emptyList())
+
+            assertEquals(emptySet(), found)
+            coVerify(exactly = 0) { repository.findExistingFilePaths(any()) }
+        }
+
     private fun recordingEntity(
         recordingId: UUID,
         recordingTimestamp: Instant,

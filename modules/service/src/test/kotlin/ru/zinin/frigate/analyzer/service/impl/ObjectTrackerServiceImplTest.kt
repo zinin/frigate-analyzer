@@ -34,7 +34,7 @@ import kotlin.test.assertTrue
 class ObjectTrackerServiceImplTest {
     private val repo =
         mockk<ObjectTrackRepository>(relaxed = true) {
-            coEvery { updateOnMatch(any(), any(), any(), any(), any(), any(), any()) } returns 1L
+            coEvery { updateOnMatch(any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
         }
     private val uuid = mockk<UUIDGeneratorHelper>()
     private val fixedNow = Instant.parse("2026-04-27T12:00:00Z")
@@ -144,6 +144,7 @@ class ObjectTrackerServiceImplTest {
         bboxY2 = y2,
         lastSeenAt = lastSeen,
         lastRecordingId = null,
+        updatedAt = lastSeen,
     )
 
     @Test
@@ -155,7 +156,7 @@ class ObjectTrackerServiceImplTest {
             assertEquals(0, delta.matchedTracksCount)
             coVerify(exactly = 0) { repo.findActive(any(), any(), any()) }
             coVerify(exactly = 0) { repo.save(any()) }
-            coVerify(exactly = 0) { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any()) }
+            coVerify(exactly = 0) { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any(), any()) }
             coVerify(exactly = 0) { transactionalOperator.execute<Any>(any()) }
         }
 
@@ -171,7 +172,7 @@ class ObjectTrackerServiceImplTest {
             assertEquals(0, delta.newTracksCount)
             assertEquals(0, delta.matchedTracksCount)
             coVerify(exactly = 0) { repo.save(any()) }
-            coVerify(exactly = 0) { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any()) }
+            coVerify(exactly = 0) { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any(), any()) }
         }
 
     @Test
@@ -206,7 +207,7 @@ class ObjectTrackerServiceImplTest {
 
             assertEquals(0, delta.newTracksCount)
             assertEquals(1, delta.matchedTracksCount)
-            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId) }
+            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId, any()) }
             coVerify(exactly = 0) { repo.save(any()) }
         }
 
@@ -271,7 +272,7 @@ class ObjectTrackerServiceImplTest {
         runTest {
             val existing = track("car", 0f, 0f, 0.5f, 0.5f)
             coEvery { repo.findActive(any(), any(), any()) } returns listOf(existing)
-            coEvery { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any()) } returns 0L
+            coEvery { repo.updateOnMatch(any(), any(), any(), any(), any(), any(), any(), any()) } returns 0L
 
             assertFailsWith<IllegalStateException> {
                 service.evaluate(
@@ -319,6 +320,7 @@ class ObjectTrackerServiceImplTest {
                     any(),
                     Instant.parse("2026-04-27T12:00:00Z"),
                     recId,
+                    any(),
                 )
             }
         }
@@ -341,7 +343,7 @@ class ObjectTrackerServiceImplTest {
             assertEquals(1, delta.reappearedTracksCount)
             assertEquals(listOf("person"), delta.reappearedClasses)
             // Reuses the existing row rather than growing the table.
-            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId) }
+            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId, any()) }
             coVerify(exactly = 0) { repo.save(any()) }
         }
 
@@ -692,9 +694,12 @@ class ObjectTrackerServiceImplTest {
     @Test
     fun `cleanupExpired delegates to repo with now-minus-retention`() =
         runTest {
+            // An explicit retention: the default is pinned by ObjectTrackerPropertiesBindingTest.
+            val oneHour = ObjectTrackerProperties(cleanupRetention = Duration.ofHours(1))
+            val svc = ObjectTrackerServiceImpl(repo, uuid, clock, oneHour, transactionalOperator)
             coEvery { repo.deleteExpired(any()) } returns 7L
 
-            val deleted = service.cleanupExpired()
+            val deleted = svc.cleanupExpired()
 
             assertEquals(7L, deleted)
             coVerify { repo.deleteExpired(Instant.parse("2026-04-27T11:00:00Z")) }
@@ -728,7 +733,7 @@ class ObjectTrackerServiceImplTest {
             assertEquals(1, delta.matchedTracksCount)
             assertEquals(0, delta.reappearedTracksCount)
             assertTrue(delta.reappearedClasses.isEmpty())
-            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId) }
+            coVerify(exactly = 1) { repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), any(), recId, any()) }
         }
 
     @Test
@@ -828,5 +833,35 @@ class ObjectTrackerServiceImplTest {
 
             assertEquals(1, delta.matchedTracksCount)
             assertEquals(0, delta.reappearedTracksCount)
+        }
+
+    @Test
+    fun `a new track is stamped with server time while last seen stays the recording time`() =
+        runTest {
+            // A recording processed two hours late: last_seen_at is its own time, updated_at the server's.
+            val recordedAt = fixedNow.minusSeconds(7200)
+            val saved = slot<ObjectTrackEntity>()
+            coEvery { repo.findActive(any(), any(), any()) } returns emptyList()
+            coEvery { uuid.generateV1() } returns UUID.randomUUID()
+            coEvery { repo.save(capture(saved)) } answers { firstArg() }
+
+            service.evaluate(rec(recordedAt), listOf(det("car", 0f, 0f, 0.5f, 0.5f)))
+
+            assertEquals(fixedNow, saved.captured.updatedAt)
+            assertEquals(recordedAt, saved.captured.lastSeenAt)
+        }
+
+    @Test
+    fun `a match stamps server time`() =
+        runTest {
+            val recordedAt = fixedNow.minusSeconds(7200)
+            val existing = track("car", 0f, 0f, 0.5f, 0.5f, lastSeen = recordedAt)
+            coEvery { repo.findActive(any(), any(), any()) } returns listOf(existing)
+
+            service.evaluate(rec(recordedAt), listOf(det("car", 0.01f, 0.0f, 0.51f, 0.5f)))
+
+            coVerify(exactly = 1) {
+                repo.updateOnMatch(existing.id!!, any(), any(), any(), any(), recordedAt, recId, fixedNow)
+            }
         }
 }

@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import ru.zinin.frigate.analyzer.core.config.properties.RecordsWatcherProperties
 import ru.zinin.frigate.analyzer.model.dto.RecordingFileDto
+import ru.zinin.frigate.analyzer.model.request.CreateRecordingRequest
 import ru.zinin.frigate.analyzer.service.helper.RecordingEntityHelper
 import ru.zinin.frigate.analyzer.service.helper.RecordingFileHelper
 import java.nio.file.FileSystems
@@ -183,6 +184,42 @@ class WatchRecordsLoopTest {
 
                 assertEquals(0, result.eventsProcessed)
                 assertEquals(1, result.eventFailures)
+                coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration skips foreign files without counting failures`() =
+        runTest {
+            val watchService = mockk<WatchService>()
+            val key = mockk<WatchKey>()
+            val present = mockk<WatchEvent<Path>>()
+            val vanished = mockk<WatchEvent<Path>>()
+            val tmpDir = Files.createTempDirectory("wrl-test-foreign")
+            try {
+                val realDir = tmpDir.resolve("2026-05-23/12/cam1")
+                Files.createDirectories(realDir)
+                // A copier's temporary names: rsync writes ".<name>.<random>" and renames it afterwards
+                // (the rename arrives as its own ENTRY_CREATE); a "*.part" may already be renamed away
+                // by the time its event is polled. Neither carries anything to index.
+                Files.createFile(realDir.resolve(".00.35.mp4.AbC123"))
+                every { watchService.poll(any<Long>(), any<TimeUnit>()) } returns key
+                every { key.watchable() } returns realDir
+                every { key.reset() } returns true
+                every { present.kind() } returns StandardWatchEventKinds.ENTRY_CREATE
+                every { present.context() } returns Path.of(".00.35.mp4.AbC123")
+                every { vanished.kind() } returns StandardWatchEventKinds.ENTRY_CREATE
+                every { vanished.context() } returns Path.of("00.45.mp4.part")
+                every { key.pollEvents() } returns listOf(present, vanished)
+                every { recordingFileHelper.parse(any()) } throws IllegalArgumentException("not a recording name")
+
+                val result = loop.runIteration(watchService, ConcurrentHashMap(), Instant.now(clock))
+
+                assertEquals(0, result.eventsProcessed)
+                assertEquals(0, result.eventFailures, "a bulk copy must not flap health with its temporary files")
+                verify(exactly = 0) { recordingFileHelper.parse(any()) }
                 coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
             } finally {
                 tmpDir.toFile().deleteRecursively()
@@ -534,4 +571,445 @@ class WatchRecordsLoopTest {
             root.toFile().deleteRecursively()
         }
     }
+
+    // --- catch-up of recordings already inside a newly registered camera directory ---
+
+    /**
+     * Parses every file except `bogus.mp4`, which fails the way an unparseable name does. The
+     * database knows none of them yet.
+     */
+    private fun stubParseAndCreate() {
+        coEvery { recordingEntityHelper.findExistingFilePaths(any()) } returns emptySet()
+        every { recordingFileHelper.parse(any()) } answers {
+            val file = firstArg<Path>()
+            if (file.fileName.toString() == "bogus.mp4") throw IllegalArgumentException("bogus filename")
+            RecordingFileDto(
+                basePath = file.parent.toString(),
+                camId = file.parent.fileName.toString(),
+                date = LocalDate.of(2026, 5, 23),
+                time = LocalTime.of(12, 0, 5),
+                timestamp = Instant.parse("2026-05-23T12:00:05Z"),
+            )
+        }
+        coEvery { recordingEntityHelper.createRecording(any()) } returns UUID.randomUUID()
+    }
+
+    /** Builds `staging/12/<camera>/<file>` and moves the hour into [date] in one rename, as a bulk copy would. */
+    private fun moveHourInto(
+        date: Path,
+        staging: Path,
+        files: Map<String, String>,
+    ) {
+        files.forEach { (camera, file) ->
+            val dir = Files.createDirectories(staging.resolve("12").resolve(camera))
+            Files.createFile(dir.resolve(file))
+        }
+        Files.move(staging.resolve("12"), date.resolve("12"))
+    }
+
+    private suspend fun runUntilAnEvent(
+        loop: WatchRecordsLoop,
+        watchService: WatchService,
+        dirs: ConcurrentHashMap<Path, WatchKey>,
+    ): IterationResult? {
+        // OS event delivery is non-deterministic on slow runners — same retry as the directory test above.
+        val deadline = System.currentTimeMillis() + 5_000
+        var result: IterationResult? = null
+        while (System.currentTimeMillis() < deadline) {
+            result = loop.runIteration(watchService, dirs, Instant.now(clock))
+            if (result.eventsProcessed > 0) break
+        }
+        return result
+    }
+
+    @Test
+    fun `registerAllDirs reports camera directories it registered for the first time`() {
+        val root = Files.createTempDirectory("rad-new-cameras")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            buildCanonicalTree(root)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+            val loop = loopFor(root)
+
+            val first = loop.registerAllDirs(root, watchService, dirs)
+            val second = loop.registerAllDirs(root, watchService, dirs)
+
+            val expected =
+                CANONICAL_DATES_IN_WINDOW
+                    .flatMap { date ->
+                        CANONICAL_HOURS.flatMap { hour ->
+                            CANONICAL_CAMERAS.map { camera -> root.resolve(date).resolve(hour).resolve(camera) }
+                        }
+                    }.toSet()
+            assertEquals(8, expected.size)
+            assertEquals(expected, first.newCameraDirs.toSet())
+            assertTrue(second.newCameraDirs.isEmpty(), "a repeat walk registers nothing new")
+            coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+        } finally {
+            watchService.close()
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `indexExistingRecordings indexes every mp4 and ignores foreign entries`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-foreign")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                Files.createFile(camera.resolve("00.05.mp4"))
+                Files.createFile(camera.resolve("00.15.mp4"))
+                Files.createFile(camera.resolve("thumb.jpg"))
+                // Temporary names of a copier that writes and then renames (a plain suffix, rsync's).
+                Files.createFile(camera.resolve("00.25.mp4.tmp"))
+                Files.createFile(camera.resolve(".00.35.mp4.AbC123"))
+                // A directory whose name looks like a recording: only regular files count.
+                Files.createDirectories(camera.resolve("nested.mp4"))
+                stubParseAndCreate()
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                assertEquals(CatchUpResult(indexed = 2, failed = 0), result)
+                coVerify(exactly = 2) { recordingEntityHelper.createRecording(any()) }
+                coVerify {
+                    recordingEntityHelper.createRecording(
+                        match { it.filePath == camera.resolve("00.05.mp4").toAbsolutePath().toString() },
+                    )
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `indexExistingRecordings keeps going after one file fails`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-failure")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                // Name order puts the failing file first, so the second one proves the loop went on.
+                Files.createFile(camera.resolve("bogus.mp4"))
+                Files.createFile(camera.resolve("later.mp4"))
+                stubParseAndCreate()
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                assertEquals(CatchUpResult(indexed = 1, failed = 1), result)
+                coVerify(exactly = 1) {
+                    recordingEntityHelper.createRecording(
+                        match { it.filePath == camera.resolve("later.mp4").toAbsolutePath().toString() },
+                    )
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `indexExistingRecordings counts a directory that vanished as one failure`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-gone")
+            try {
+                val result = loopFor(root).indexExistingRecordings(root.resolve("2026-05-23/12/gone"))
+
+                assertEquals(CatchUpResult(indexed = 0, failed = 1), result)
+                coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `indexExistingRecordings skips a temporary file that vanished before its stat`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-vanished-part")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                Files.createFile(camera.resolve("00.05.mp4"))
+                val temp = Files.createFile(camera.resolve("00.05.mp4.part"))
+                stubParseAndCreate()
+                coEvery { recordingEntityHelper.createRecording(any()) } answers {
+                    Files.delete(temp)
+                    UUID.randomUUID()
+                }
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                assertEquals(CatchUpResult(indexed = 1, failed = 0), result)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration indexes recordings already inside a newly created hour directory`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-catch-up")
+            val staging = Files.createTempDirectory("wrl-catch-up-staging")
+            val watchService = FileSystems.getDefault().newWatchService()
+            try {
+                val date = Files.createDirectories(root.resolve("2026-05-23"))
+                date.register(watchService, StandardWatchEventKinds.ENTRY_CREATE)
+                // The whole hour appears at once: Frigate creates HH/<camera>/ and drops the first
+                // segment in before the directory can be watched; a bulk copy does the same at scale.
+                moveHourInto(date, staging, mapOf("cam1" to "00.05.mp4", "cam2" to "00.05.mp4"))
+                stubParseAndCreate()
+                val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+                val result = runUntilAnEvent(loopFor(root), watchService, dirs)
+
+                assertEquals(1, result?.eventsProcessed)
+                assertEquals(0, result?.eventFailures)
+                coVerify(exactly = 2) { recordingEntityHelper.createRecording(any()) }
+                assertTrue(dirs.containsKey(date.resolve("12/cam1")))
+                assertTrue(dirs.containsKey(date.resolve("12/cam2")))
+            } finally {
+                watchService.close()
+                root.toFile().deleteRecursively()
+                staging.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration counts a recording that fails during catch-up as an event failure`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-catch-up-failure")
+            val staging = Files.createTempDirectory("wrl-catch-up-failure-staging")
+            val watchService = FileSystems.getDefault().newWatchService()
+            try {
+                val date = Files.createDirectories(root.resolve("2026-05-23"))
+                date.register(watchService, StandardWatchEventKinds.ENTRY_CREATE)
+                moveHourInto(date, staging, mapOf("cam1" to "00.05.mp4", "cam2" to "bogus.mp4"))
+                stubParseAndCreate()
+
+                val result = runUntilAnEvent(loopFor(root), watchService, ConcurrentHashMap())
+
+                assertEquals(1, result?.eventsProcessed)
+                assertEquals(1, result?.eventFailures)
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                watchService.close()
+                root.toFile().deleteRecursively()
+                staging.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `indexExistingRecordings creates only the recordings the database does not know yet`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-known")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                val known = Files.createFile(camera.resolve("00.05.mp4")).toAbsolutePath().toString()
+                val missing = Files.createFile(camera.resolve("00.15.mp4")).toAbsolutePath().toString()
+                Files.createFile(camera.resolve("thumb.jpg"))
+                stubParseAndCreate()
+                coEvery { recordingEntityHelper.findExistingFilePaths(any()) } returns setOf(known)
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                // One lookup for the whole directory, recordings only; no create-or-find, and so no
+                // "Recording already exists" WARN, for the file the database already has.
+                assertEquals(CatchUpResult(indexed = 1, failed = 0), result)
+                coVerify(exactly = 1) { recordingEntityHelper.findExistingFilePaths(listOf(known, missing)) }
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(any()) }
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(match { it.filePath == missing }) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `indexExistingRecordings creates or finds every file when the lookup fails`() =
+        runTest {
+            val root = Files.createTempDirectory("ier-lookup-failure")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                Files.createFile(camera.resolve("00.05.mp4"))
+                Files.createFile(camera.resolve("00.15.mp4"))
+                stubParseAndCreate()
+                coEvery { recordingEntityHelper.findExistingFilePaths(any()) } throws IllegalStateException("database is down")
+
+                val result = loopFor(root).indexExistingRecordings(camera)
+
+                assertEquals(CatchUpResult(indexed = 2, failed = 0), result)
+                coVerify(exactly = 1) { recordingEntityHelper.findExistingFilePaths(any()) }
+                coVerify(exactly = 2) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    /**
+     * A key holding one OVERFLOW, the way the JDK delivers it: every event after an overflow is folded
+     * into its count, so it always comes alone. context() is deliberately not stubbed — an overflow
+     * carries no file, and touching it would throw and surface as an event failure.
+     */
+    private fun overflowKey(dir: Path): WatchKey {
+        val overflow = mockk<WatchEvent<Any>>()
+        every { overflow.kind() } returns StandardWatchEventKinds.OVERFLOW
+        return mockk<WatchKey> {
+            every { watchable() } returns dir
+            every { reset() } returns true
+            every { pollEvents() } returns listOf(overflow)
+        }
+    }
+
+    private fun polling(key: WatchKey): WatchService = mockk { every { poll(any<Long>(), any<TimeUnit>()) } returns key }
+
+    @Test
+    fun `runIteration re-lists a camera directory whose events were lost`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-overflow")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                val known = Files.createFile(camera.resolve("00.05.mp4")).toAbsolutePath().toString()
+                val lost = Files.createFile(camera.resolve("00.15.mp4")).toAbsolutePath().toString()
+                stubParseAndCreate()
+                coEvery { recordingEntityHelper.findExistingFilePaths(any()) } returns setOf(known)
+
+                val result = loopFor(root).runIteration(polling(overflowKey(camera)), ConcurrentHashMap(), Instant.now(clock))
+
+                // The recovered recording counts as processed, as its lost ENTRY_CREATE would have.
+                assertEquals(1, result.eventsProcessed)
+                assertEquals(0, result.eventFailures)
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(any()) }
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(match { it.filePath == lost }) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration counts what a re-list recovers as processed beside what fails`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-overflow-partial")
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                Files.createFile(camera.resolve("00.05.mp4"))
+                Files.createFile(camera.resolve("bogus.mp4"))
+                stubParseAndCreate()
+
+                val result = loopFor(root).runIteration(polling(overflowKey(camera)), ConcurrentHashMap(), Instant.now(clock))
+
+                // (1, 1) rather than (0, 1): the supervisor backs off on an iteration with failures and
+                // no success, as if the watcher itself were broken.
+                assertEquals(1, result.eventsProcessed)
+                assertEquals(1, result.eventFailures)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration counts a re-walk that cannot start as one failure`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-overflow-hour-gone")
+            try {
+                // An hour directory removed after its key overflowed: walking a missing start throws.
+                val gone = root.resolve("2026-05-23/12")
+
+                val result = loopFor(root).runIteration(polling(overflowKey(gone)), ConcurrentHashMap(), Instant.now(clock))
+
+                assertEquals(0, result.eventsProcessed)
+                assertEquals(1, result.eventFailures)
+                coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `runIteration recovers every recording of a real overflow`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-real-overflow")
+            val watchService = FileSystems.getDefault().newWatchService()
+            try {
+                val camera = Files.createDirectories(root.resolve("2026-05-23/12/cam1"))
+                val dirs = ConcurrentHashMap<Path, WatchKey>()
+                dirs[camera] = camera.register(watchService, StandardWatchEventKinds.ENTRY_CREATE)
+                stubParseAndCreate()
+                val created = mutableListOf<String>()
+                coEvery { recordingEntityHelper.createRecording(any()) } answers {
+                    created += firstArg<CreateRecordingRequest>().filePath
+                    UUID.randomUUID()
+                }
+                coEvery { recordingEntityHelper.findExistingFilePaths(any()) } answers {
+                    firstArg<Collection<String>>().filter { it in created }.toSet()
+                }
+                // More files than the JDK keeps events for (512 per key), all before the first poll.
+                val files =
+                    (0 until 600).map { i ->
+                        Files.createFile(camera.resolve("%05d.mp4".format(i))).toAbsolutePath().toString()
+                    }
+                // Let the JDK's poller queue every event first, so the key overflows before it is polled.
+                Thread.sleep(1_000)
+
+                val loop = loopFor(root)
+                var failures = 0
+                // A polling WatchService (macOS) delivers seconds later; the deadline covers it.
+                val deadline = System.currentTimeMillis() + 15_000
+                while (created.size < files.size && System.currentTimeMillis() < deadline) {
+                    failures += loop.runIteration(watchService, dirs, Instant.now(clock)).eventFailures
+                }
+
+                // Every file exactly once: the listing found those whose events the overflow folded away.
+                assertEquals(files.size, created.size)
+                assertEquals(files.toSet(), created.toSet())
+                assertEquals(0, failures)
+                // Only a listing looks the paths up: proof that the batch was an overflow, not events.
+                coVerify(atLeast = 1) { recordingEntityHelper.findExistingFilePaths(any()) }
+            } finally {
+                watchService.close()
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `recoverLostEvents walks an hour directory again and lists only the camera directories it missed`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-overflow-hour")
+            val watchService = FileSystems.getDefault().newWatchService()
+            try {
+                val hour = Files.createDirectories(root.resolve("2026-05-23/12"))
+                // cam1's ENTRY_CREATE went with the overflow, so it was never registered. cam2 was: its
+                // files come through its own key, and a kernel-wide overflow lists it there, not here.
+                val missed = Files.createDirectories(hour.resolve("cam1"))
+                val file = Files.createFile(missed.resolve("00.05.mp4")).toAbsolutePath().toString()
+                val watched = Files.createDirectories(hour.resolve("cam2"))
+                Files.createFile(watched.resolve("00.05.mp4"))
+                val dirs = ConcurrentHashMap<Path, WatchKey>()
+                dirs[watched] = watched.register(watchService, StandardWatchEventKinds.ENTRY_CREATE)
+                stubParseAndCreate()
+
+                val result = loopFor(root).recoverLostEvents(hour, watchService, dirs)
+
+                assertEquals(CatchUpResult(indexed = 1, failed = 0), result)
+                assertTrue(dirs.containsKey(missed))
+                coVerify(exactly = 1) { recordingEntityHelper.findExistingFilePaths(any()) }
+                coVerify(exactly = 1) { recordingEntityHelper.findExistingFilePaths(listOf(file)) }
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(any()) }
+                coVerify(exactly = 1) { recordingEntityHelper.createRecording(match { it.filePath == file }) }
+            } finally {
+                watchService.close()
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `recoverLostEvents counts a camera directory that cannot be listed as one failure`() =
+        runTest {
+            val root = Files.createTempDirectory("wrl-overflow-gone")
+            val watchService = FileSystems.getDefault().newWatchService()
+            try {
+                val result =
+                    loopFor(root).recoverLostEvents(root.resolve("2026-05-23/12/gone"), watchService, ConcurrentHashMap())
+
+                assertEquals(CatchUpResult(indexed = 0, failed = 1), result)
+                coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                watchService.close()
+                root.toFile().deleteRecursively()
+            }
+        }
 }

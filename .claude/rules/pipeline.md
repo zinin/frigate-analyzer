@@ -75,7 +75,7 @@ Coroutine-based producer-consumer pattern using Kotlin Channels.
 | Task | Location | Purpose |
 |------|----------|---------|
 | WatchRecordsTask | `core/task/` | Coroutine supervisor that drives WatchRecordsLoop; owns lifecycle, backoff, health state |
-| WatchRecordsLoop | `core/task/` | Stateless logic of a single iteration: poll + handle ENTRY_CREATE + periodic cleanup |
+| WatchRecordsLoop | `core/task/` | Stateless logic of a single iteration: poll + handle ENTRY_CREATE + re-list on OVERFLOW + periodic cleanup |
 | WatchRecordsTaskHealthIndicator | `core/task/` | HealthIndicator that exposes task state via `/actuator/health` |
 | FirstTimeScanTask | `core/task/` | One-off startup backfill of `.mp4` files already on disk, bounded by `FIRST_SCAN_PERIOD` (defaults to `WATCH_PERIOD` truncated to whole days; the window is whole days in UTC); disabled by default — run the backfill with `DISABLE_FIRST_SCAN=false`. Prunes out-of-window date subtrees the same way `registerAllDirs` does and reuses the walk's own file attributes (no per-file re-stat) — those attributes come from a walk without `FOLLOW_LINKS`, so a symlinked `.mp4` is no longer indexed, unlike the old `Files.walk(...).filter { isRegularFile }` which followed links (theoretical here: Frigate creates no symlinks). Per-file failures are counted and skipped, not fatal — the previous `.catch {}` on the outer flow terminated the whole scan on the first bad file. `indexed` means create-or-find: a re-run over an already indexed window finishes but logs ~52k "Recording already exists" warnings. `failed` covers both phases (unreadable entries the walk skipped + files whose parse or create-or-find threw); per-entry WARNs collapse into one summary after `FAILURE_LOG_LIMIT = 100`. Before widening the window, note that the walk materializes the whole file list before processing: peak memory is proportional to the file count in the window. Count UTC dates, not days of duration — `P1D` is today **and** yesterday, i.e. two dates × three cameras × 8 640 ten-second segments ≈ 52k `ScanFile` records at the default (~10 MB at roughly 200 bytes per record), and on the order of 800k for a `P30D` window (31 dates) — about 150 MB — on a 3.2M-file volume, whose ~124 dates are the real ceiling at roughly 600 MB. `FIRST_SCAN_PERIOD` deliberately has NO upper bound (recovering a long outage is a legitimate reason to widen it, and a hard cap would only swap one way of losing the gap for another); a window wider than `WIDE_SCAN_WINDOW_DAYS = 7` logs a WARN naming it when the scan starts. Logic lives in `scan()`; `run()` is a detached fire-and-forget launch — TODO: the scope is not cancelled on shutdown (known, out of scope), which is exactly why tests drive `scan()` directly. |
 | StartupTelegramNotifier | `core/application/` | Sends owner one Telegram message on ApplicationReadyEvent (indirect restart-frequency signal) |
@@ -102,6 +102,39 @@ the fact. Three rules, all in `preVisitDirectory`:
   invariant: no recording file is ever enumerated during registration**, and the log line shows it
   directly (`... visited 320 entries (0 files, 0 failed) in 41ms`).
 
+Registration itself never lists files, but a runtime sub-walk is followed by a catch-up. Frigate
+creates `HH/<camera>/` and drops the first segment into it before the watch key on that directory
+exists, so that file never produces ENTRY_CREATE — the first segment of an hour used to go missing
+this way. After a `runIteration` sub-walk, `indexExistingRecordings` lists the direct `.mp4`
+children of every camera directory the walk registered for the first time
+(`RegistrationResult.newCameraDirs`) and indexes them create-or-find, the same way as a file event;
+one lookup per directory (`findExistingFilePaths`) first skips the paths the database already has,
+and a failed lookup leaves every file to create-or-find. The startup walk and a WatchService re-creation (both in `WatchRecordsTask.ensureWatchService`)
+ignore the list, so nothing is enumerated there. One INFO `Catch-up: indexed N recordings already
+present in <dir>` per directory that held files; a failed file is a WARN and one `eventFailures`
+(per-file WARNs collapse after `FAILURE_LOG_LIMIT = 100`), an unlistable directory counts once. A
+file created between the registration and the listing arrives twice — through the listing and as
+an event — and costs one `Recording already exists` WARN.
+
+`OVERFLOW` re-lists the directory whose key overflowed (`recoverLostEvents`). The JDK keeps at most
+512 pending events per watch key; past that it drops **all** pending events of the key, queues one
+OVERFLOW and folds every later event into its count until the key is polled. So an OVERFLOW comes
+alone in its batch, and everything created since the previous poll has to come from a listing. Frigate
+itself creates one file per ten-second segment — at most 360 per camera-hour directory — but a copier
+that writes under a temporary name and renames creates two events per file, so a watcher that falls
+behind such a copy can overflow. A camera directory is listed the way a new one is; a directory above
+it is walked again, which registers the subdirectories whose ENTRY_CREATE was lost and lists the camera
+directories among them. A recording the re-list indexes counts in `eventsProcessed`, as its lost
+ENTRY_CREATE would have, and a failed re-list in `eventFailures`. WARN `Watch events lost (OVERFLOW)
+in <dir>: re-listing it` marks it, and the catch-up's INFO says how many recordings came back. A file
+created between the poll and the listing is indexed by the listing and then arrives as ENTRY_CREATE in
+the key's next batch, costing one `Recording already exists` WARN, as in the catch-up. The kernel's
+`IN_Q_OVERFLOW` reaches every key: every camera directory in the window is then listed once — a walk
+lists only the ones it registers for the first time — and the directories above them are walked again.
+At the default `WATCH_PERIOD` that is two days of recordings, one listing and one lookup per camera
+directory. Temporary names themselves (`.name.XXXXXX`, `*.part`, anything not ending in `.mp4`) are skipped
+silently on both paths — an ENTRY_CREATE for one is neither processed nor a failure.
+
 The cutoff is computed once per traversal so a walk crossing midnight cannot apply two different
 windows. A date directory whose first path segment under the root is not the date itself triggers a
 WARN (`isDateAtUnexpectedDepth`) — once per TRAVERSAL, not once per process: the flag is a local of
@@ -125,8 +158,8 @@ backoff-and-retry, exactly like `Files.walk` before — an empty "successful" re
 leave health stuck DOWN. An unreadable SUBDIRECTORY reaches `visitFileFailed` (the walk opens a
 directory before `preVisitDirectory` runs) and is counted in `RegistrationResult.failed`, logged
 (per-entry WARNs collapse into one summary after `FAILURE_LOG_LIMIT = 100`) and skipped — accepted
-observable degradation instead of a permanent retry loop over one broken directory. Both callers
-discard `RegistrationResult.failed`, so it reaches neither health nor the backoff progression —
+observable degradation instead of a permanent retry loop over one broken directory. Every caller
+discards `RegistrationResult.failed`, so it reaches neither health nor the backoff progression —
 "observable" means the log line only. The downstream consequence, a camera whose recordings stop
 being indexed, is what the signal-loss monitor alerts on. A failure of
 `dir.register(...)` itself (inotify ENOSPC/EACCES) still aborts the walk and lands in the
@@ -172,7 +205,7 @@ Activation is gated by `@ConditionalOnProperty(application.signal-loss.enabled=t
 
 | Component | Location | Purpose |
 |-----------|----------|---------|
-| ObjectTracksCleanupTask | `core/task/` | `@Scheduled` cleanup of `object_tracks` rows with `last_seen_at < now() - NOTIFICATIONS_TRACK_CLEANUP_RETENTION` |
+| ObjectTracksCleanupTask | `core/task/` | `@Scheduled` cleanup of `object_tracks` rows with `updated_at < now() - NOTIFICATIONS_TRACK_CLEANUP_RETENTION` (`updated_at` is server time of the last insert or match) |
 
 Tracker logic (clustering same-class detections, IoU matching across recordings, TTL refresh) lives in the service module; `object_tracks` schema is documented in `database.md`. The facade calls into the tracker before deciding whether to enqueue a Telegram notification.
 

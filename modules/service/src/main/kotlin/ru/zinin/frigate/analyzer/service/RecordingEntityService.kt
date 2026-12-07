@@ -15,6 +15,12 @@ data class SavedProcessingResult(
 interface RecordingEntityService {
     suspend fun createRecording(request: CreateRecordingRequest): UUID
 
+    /**
+     * Пути из [filePaths], у которых уже есть запись, одним запросом; пустой список в базу не ходит.
+     * Чтение из одного запроса, поэтому без `@Transactional` — см. «Connection pool» в `database.md`.
+     */
+    suspend fun findExistingFilePaths(filePaths: Collection<String>): Set<String>
+
     suspend fun findUnprocessedRecordings(limit: Int = 10): List<RecordingDto>
 
     suspend fun saveProcessingResult(request: SaveProcessingResultRequest): SavedProcessingResult
