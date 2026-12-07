@@ -33,7 +33,9 @@ data class ObjectTrackEntity(
     /**
      * Server time of the last insert or match — unlike [lastSeenAt], which is a recording time.
      * Cleanup goes by it, so the tracks of a backlog processed hours late live while it is drained.
-     * No default: the column is NOT NULL, and a forgotten value must fail to compile, not to insert.
+     * No Kotlin default: a forgotten value must fail to compile. The column's DEFAULT now() serves
+     * only the application version before 1.0.7, which does not know the column (a deploy in
+     * progress, a rollback of the image); this code always sets it.
      */
     @Column("updated_at")
     var updatedAt: Instant?,

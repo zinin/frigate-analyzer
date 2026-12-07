@@ -81,7 +81,7 @@ Migrations location: `docker/liquibase/migration/`
 | bbox_x1, bbox_y1, bbox_x2, bbox_y2 | REAL | Representative bbox of latest match |
 | last_seen_at | TIMESTAMPTZ | Last match timestamp (updated via GREATEST) |
 | last_recording_id | UUID NULL | FK → recordings (ON DELETE SET NULL) |
-| updated_at | TIMESTAMPTZ NOT NULL | Server time of the last insert or match (migration 1.0.7); cleanup goes by it |
+| updated_at | TIMESTAMPTZ NOT NULL DEFAULT now() | Server time of the last insert or match (migration 1.0.7); cleanup goes by it. The default serves only an application version that predates the column (a deploy in progress, a rollback of the image); the application always sets it |
 
 Index: `idx_object_tracks_cam_lastseen (cam_id, last_seen_at DESC)`. Cleanup via `ObjectTracksCleanupTask`,
 by `updated_at` — not by `last_seen_at`, which is a recording time: a backlog processed hours late

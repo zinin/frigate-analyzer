@@ -1,5 +1,6 @@
 package ru.zinin.frigate.analyzer.core.repository
 
+import kotlinx.coroutines.reactor.awaitSingleOrNull
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.r2dbc.core.DatabaseClient
 import org.springframework.test.context.junit.jupiter.SpringExtension
 import ru.zinin.frigate.analyzer.core.IntegrationTestBase
 import ru.zinin.frigate.analyzer.model.persistent.ObjectTrackEntity
@@ -28,6 +30,9 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
 
     @Autowired
     private lateinit var recordingRepository: RecordingEntityRepository
+
+    @Autowired
+    private lateinit var databaseClient: DatabaseClient
 
     private val baseTime = Instant.parse("2026-04-27T12:00:00Z")
 
@@ -257,6 +262,27 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
             val actual = repository.findById(track.id!!)!!
             assertEquals(baseTime.minusSeconds(60), actual.creationTimestamp)
             assertEquals(baseTime, actual.lastSeenAt)
+        }
+    }
+
+    @Test
+    fun `a track inserted without updated_at, as the previous version does, gets the database time`() {
+        runBlocking {
+            val id = UUID.randomUUID()
+
+            databaseClient
+                .sql(
+                    "INSERT INTO object_tracks " +
+                        "(id, creation_timestamp, cam_id, class_name, bbox_x1, bbox_y1, bbox_x2, bbox_y2, last_seen_at) " +
+                        "VALUES (:id, :ts, 'front', 'car', 0, 0, 1, 1, :ts)",
+                ).bind("id", id)
+                .bind("ts", baseTime)
+                .then()
+                .awaitSingleOrNull()
+
+            val actual = repository.findById(id)
+            assertNotNull(actual)
+            assertNotNull(actual!!.updatedAt)
         }
     }
 

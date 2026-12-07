@@ -13,4 +13,14 @@
             ALTER TABLE object_tracks DROP COLUMN IF EXISTS updated_at;
         </rollback>
     </changeSet>
+
+    <changeSet author="zinin" id="20261207-02-object-tracks-updated-at-default">
+        <comment>Server time for an insert that does not name updated_at: the application version before 1.0.7 does not know the column, during a deploy and after a rollback of the image</comment>
+        <sql>
+            ALTER TABLE object_tracks ALTER COLUMN updated_at SET DEFAULT now();
+        </sql>
+        <rollback>
+            ALTER TABLE object_tracks ALTER COLUMN updated_at DROP DEFAULT;
+        </rollback>
+    </changeSet>
 </databaseChangeLog>
