@@ -75,7 +75,7 @@ Migrations location: `docker/liquibase/migration/`
 | Column | Type | Purpose |
 |--------|------|---------|
 | id | UUID | Primary key |
-| creation_timestamp | TIMESTAMPTZ | First time this track was seen |
+| creation_timestamp | TIMESTAMPTZ | Earliest recording timestamp the track was seen at; moved back (`LEAST`) when an older recording matches, as in a backlog drained newest-first. `findActive` matches a recording at `t` to a track whose span `[creation_timestamp, last_seen_at]` comes within TTL of `t` on either side |
 | cam_id | VARCHAR(255) | Camera identifier |
 | class_name | VARCHAR(255) | YOLO class |
 | bbox_x1, bbox_y1, bbox_x2, bbox_y2 | REAL | Representative bbox of latest match |

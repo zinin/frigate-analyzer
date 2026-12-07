@@ -11,18 +11,25 @@ import java.util.UUID
 
 @Repository
 interface ObjectTrackRepository : CoroutineCrudRepository<ObjectTrackEntity, UUID> {
+    /**
+     * Tracks of [camId] whose sightings `[creation_timestamp, last_seen_at]` come within TTL of a
+     * recording at `t`, on either side; callers pass `t − ttl` and `t + ttl`. For recordings processed
+     * in order this is the old window around `last_seen_at`. For a backlog drained newest-first it is
+     * what keeps one track: `last_seen_at` only moves forward, so a window around it alone would lose
+     * the track every TTL of recording time and announce the same object again.
+     */
     @Query(
         """
         SELECT * FROM object_tracks
         WHERE cam_id = :camId
           AND last_seen_at >= :minLastSeen
-          AND last_seen_at <= :maxLastSeen
+          AND creation_timestamp <= :maxFirstSeen
         """,
     )
     suspend fun findActive(
         @Param("camId") camId: String,
         @Param("minLastSeen") minLastSeen: Instant,
-        @Param("maxLastSeen") maxLastSeen: Instant,
+        @Param("maxFirstSeen") maxFirstSeen: Instant,
     ): List<ObjectTrackEntity>
 
     @Modifying
@@ -33,6 +40,7 @@ interface ObjectTrackRepository : CoroutineCrudRepository<ObjectTrackEntity, UUI
             bbox_y1 = CASE WHEN :lastSeenAt >= last_seen_at THEN :y1 ELSE bbox_y1 END,
             bbox_x2 = CASE WHEN :lastSeenAt >= last_seen_at THEN :x2 ELSE bbox_x2 END,
             bbox_y2 = CASE WHEN :lastSeenAt >= last_seen_at THEN :y2 ELSE bbox_y2 END,
+            creation_timestamp = LEAST(creation_timestamp, :lastSeenAt),
             last_seen_at = GREATEST(last_seen_at, :lastSeenAt),
             last_recording_id = CASE WHEN :lastSeenAt >= last_seen_at THEN :lastRecordingId ELSE last_recording_id END,
             updated_at = :updatedAt
