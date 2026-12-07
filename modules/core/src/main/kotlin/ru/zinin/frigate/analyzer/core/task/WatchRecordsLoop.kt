@@ -34,6 +34,13 @@ private val logger = KotlinLogging.logger {}
 /** After this many unreadable entries the per-entry WARNs collapse into one summary line. */
 private const val FAILURE_LOG_LIMIT = 100
 
+/**
+ * Frigate's recordings are `.mp4`; anything else under a camera directory — a copier's temporary name
+ * (`.name.XXXXXX`, `*.part`), a thumbnail — is not a recording. Shared by ENTRY_CREATE and the catch-up,
+ * so the two paths agree on the same input.
+ */
+private fun isRecordingName(file: Path): Boolean = file.fileName.toString().endsWith(".mp4")
+
 // iter-2 CRITICAL-1: 3 fields per design §5.2.1 — eventsProcessed, eventFailures
 // (for onPollCompleted), lastCleanupAt. WatchRecordsLoop.runIteration catches per-event
 // exceptions internally and counts them in eventFailures.
@@ -123,10 +130,13 @@ class WatchRecordsLoop(
             try {
                 for (event in key.pollEvents()) {
                     if (event.kind() == OVERFLOW) {
-                        // The JDK keeps at most 512 pending events per key and replaces the rest with
-                        // one OVERFLOW. A Frigate camera-hour directory holds at most 360 ten-second
-                        // segments, so with that layout it cannot fire; when it does, this line is the
-                        // only trace of the files whose events were dropped. Neither processed nor failed.
+                        // The JDK keeps at most 512 pending events per key; past that it drops ALL
+                        // pending events of the key and queues one OVERFLOW (the kernel's IN_Q_OVERFLOW
+                        // reaches every key the same way). Frigate creates at most 360 files per
+                        // camera-hour, but a copier that writes under a temporary name and renames makes
+                        // two events per file, so a watcher that falls behind such a copy can overflow.
+                        // The files whose events were dropped are not indexed: this line is their only
+                        // trace. Neither processed nor failed.
                         logger.warn { "Watch events lost (OVERFLOW) in $dir: recordings created there meanwhile may be missing" }
                         continue
                     }
@@ -163,6 +173,13 @@ class WatchRecordsLoop(
                             } else {
                                 logger.info { "Skipping old directory: $fullPath" }
                             }
+                        } else if (!isRecordingName(fullPath)) {
+                            // A copier's temporary name (rsync's ".name.XXXXXX", "*.part") or another
+                            // foreign file: the final name arrives as its own ENTRY_CREATE. Skipped as the
+                            // catch-up skips it — neither processed nor a failure, so a bulk copy does not
+                            // flap health with one WARN and one failure per temporary file.
+                            logger.debug { "Skipping non-recording file: $fullPath" }
+                            continue
                         } else {
                             val attrs = Files.readAttributes(fullPath, BasicFileAttributes::class.java)
                             val recordingId = indexRecording(fullPath, attrs.creationTime().toInstant())
@@ -365,7 +382,7 @@ class WatchRecordsLoop(
         for (file in children) {
             try {
                 val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!attrs.isRegularFile || !file.fileName.toString().endsWith(".mp4")) continue
+                if (!attrs.isRegularFile || !isRecordingName(file)) continue
                 indexRecording(file, attrs.creationTime().toInstant())
                 indexed++
             } catch (e: CancellationException) {

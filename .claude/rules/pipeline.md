@@ -115,9 +115,14 @@ present in <dir>` per directory that held files; a failed file is a WARN and one
 file created between the registration and the listing arrives twice — through the listing and as
 an event — and costs one `Recording already exists` WARN.
 
-`OVERFLOW` (events dropped past the JDK's 512 pending events per watch key) is logged as a WARN
-naming the directory; nothing is re-listed. A Frigate camera-hour directory holds at most 360
-ten-second segments, so with Frigate's layout it cannot fire.
+`OVERFLOW` is logged as a WARN naming the directory; nothing is re-listed. The JDK keeps at most 512
+pending events per watch key, and past that it drops **all** pending events of the key and queues one
+OVERFLOW (the kernel's `IN_Q_OVERFLOW` reaches every key the same way). Frigate itself creates one
+file per ten-second segment — at most 360 per camera-hour directory — but a copier that writes under
+a temporary name and renames creates two events per file, so a watcher that falls behind such a copy
+can overflow. The recordings whose events were dropped are then not indexed; the WARN is their only
+trace. Temporary names themselves (`.name.XXXXXX`, `*.part`, anything not ending in `.mp4`) are skipped
+silently on both paths — an ENTRY_CREATE for one is neither processed nor a failure.
 
 The cutoff is computed once per traversal so a walk crossing midnight cannot apply two different
 windows. A date directory whose first path segment under the root is not the date itself triggers a

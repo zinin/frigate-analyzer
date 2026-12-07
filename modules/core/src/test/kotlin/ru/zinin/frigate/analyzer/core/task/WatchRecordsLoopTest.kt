@@ -190,6 +190,42 @@ class WatchRecordsLoopTest {
         }
 
     @Test
+    fun `runIteration skips foreign files without counting failures`() =
+        runTest {
+            val watchService = mockk<WatchService>()
+            val key = mockk<WatchKey>()
+            val present = mockk<WatchEvent<Path>>()
+            val vanished = mockk<WatchEvent<Path>>()
+            val tmpDir = Files.createTempDirectory("wrl-test-foreign")
+            try {
+                val realDir = tmpDir.resolve("2026-05-23/12/cam1")
+                Files.createDirectories(realDir)
+                // A copier's temporary names: rsync writes ".<name>.<random>" and renames it afterwards
+                // (the rename arrives as its own ENTRY_CREATE); a "*.part" may already be renamed away
+                // by the time its event is polled. Neither carries anything to index.
+                Files.createFile(realDir.resolve(".00.35.mp4.AbC123"))
+                every { watchService.poll(any<Long>(), any<TimeUnit>()) } returns key
+                every { key.watchable() } returns realDir
+                every { key.reset() } returns true
+                every { present.kind() } returns StandardWatchEventKinds.ENTRY_CREATE
+                every { present.context() } returns Path.of(".00.35.mp4.AbC123")
+                every { vanished.kind() } returns StandardWatchEventKinds.ENTRY_CREATE
+                every { vanished.context() } returns Path.of("00.45.mp4.part")
+                every { key.pollEvents() } returns listOf(present, vanished)
+                every { recordingFileHelper.parse(any()) } throws IllegalArgumentException("not a recording name")
+
+                val result = loop.runIteration(watchService, ConcurrentHashMap(), Instant.now(clock))
+
+                assertEquals(0, result.eventsProcessed)
+                assertEquals(0, result.eventFailures, "a bulk copy must not flap health with its temporary files")
+                verify(exactly = 0) { recordingFileHelper.parse(any()) }
+                coVerify(exactly = 0) { recordingEntityHelper.createRecording(any()) }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
     fun `runIteration runs cleanup when interval elapsed`() =
         runTest {
             val watchService = mockk<WatchService>()
@@ -619,6 +655,9 @@ class WatchRecordsLoopTest {
                 Files.createFile(camera.resolve("00.05.mp4"))
                 Files.createFile(camera.resolve("00.15.mp4"))
                 Files.createFile(camera.resolve("thumb.jpg"))
+                // Temporary names of a copier that writes and then renames (a plain suffix, rsync's).
+                Files.createFile(camera.resolve("00.25.mp4.tmp"))
+                Files.createFile(camera.resolve(".00.35.mp4.AbC123"))
                 // A directory whose name looks like a recording: only regular files count.
                 Files.createDirectories(camera.resolve("nested.mp4"))
                 stubParseAndCreate()
