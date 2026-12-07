@@ -23,4 +23,14 @@
             ALTER TABLE object_tracks ALTER COLUMN updated_at DROP DEFAULT;
         </rollback>
     </changeSet>
+
+    <changeSet author="zinin" id="20261207-03-drop-object-tracks-lastseen-index">
+        <comment>The cleanup goes by updated_at now and findActive uses idx_object_tracks_cam_lastseen: nothing reads idx_object_tracks_lastseen any more</comment>
+        <sql>
+            DROP INDEX IF EXISTS idx_object_tracks_lastseen;
+        </sql>
+        <rollback>
+            CREATE INDEX idx_object_tracks_lastseen ON object_tracks (last_seen_at);
+        </rollback>
+    </changeSet>
 </databaseChangeLog>
