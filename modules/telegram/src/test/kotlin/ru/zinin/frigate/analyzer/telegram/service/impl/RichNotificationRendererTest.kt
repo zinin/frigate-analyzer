@@ -6,6 +6,7 @@ import org.springframework.context.support.StaticMessageSource
 import ru.zinin.frigate.analyzer.ai.description.api.DescriptionResult
 import ru.zinin.frigate.analyzer.telegram.i18n.MessageResolver
 import ru.zinin.frigate.analyzer.telegram.service.model.DescriptionState
+import ru.zinin.frigate.analyzer.telegram.service.model.LateMark
 import ru.zinin.frigate.analyzer.telegram.service.model.RecordingNotificationData
 import java.util.Locale
 import kotlin.test.assertContains
@@ -254,5 +255,49 @@ class RichNotificationRendererTest {
     fun `media id is stable and zero based`() {
         assertEquals("f0", RichNotificationRenderer.mediaId(0))
         assertEquals("f9", RichNotificationRenderer.mediaId(9))
+    }
+
+    @Test
+    fun `a late mark replaces the heading`() {
+        val html =
+            renderer.render(data().copy(late = LateMark(time = "12:45", age = "2 h 5 min")), DescriptionState.Absent, 1, "en")
+
+        assertContains(html, "<h2>⏰ Late: recorded at 12:45, 2 h 5 min ago</h2>")
+        assertFalse(html.contains("Recording processing complete"), "the late heading replaces the usual one")
+    }
+
+    @Test
+    fun `the late heading is localized`() {
+        val html =
+            renderer.render(data().copy(late = LateMark(time = "12:45", age = "2 ч 5 мин")), DescriptionState.Absent, 1, "ru")
+
+        assertContains(html, "<h2>⏰ Запоздало: запись от 12:45, 2 ч 5 мин назад</h2>")
+    }
+
+    @Test
+    fun `without a late mark the heading stays as it was`() {
+        assertContains(renderer.render(data(), DescriptionState.Absent, 1, "en"), "<h2>📹 Recording processing complete</h2>")
+    }
+
+    @Test
+    fun `late heading values are escaped`() {
+        val html = renderer.render(data().copy(late = LateMark(time = "<b>", age = "R&D")), DescriptionState.Absent, 1, "en")
+
+        assertContains(html, "&lt;b&gt;")
+        assertContains(html, "R&amp;D")
+        assertFalse(html.contains("<b>"), "a value of the late heading must never reach Telegram as markup")
+    }
+
+    @Test
+    fun `the late heading survives every description state`() {
+        // The description edit re-renders the message with Ready or Failed; the heading must stay.
+        val late = data().copy(late = LateMark(time = "12:45", age = "2 h 5 min"))
+        listOf(
+            DescriptionState.Pending,
+            DescriptionState.Failed,
+            DescriptionState.Ready(DescriptionResult(short = "s", detailed = "d")),
+        ).forEach { state ->
+            assertContains(renderer.render(late, state, 1, "en"), "<h2>⏰ Late: recorded at 12:45, 2 h 5 min ago</h2>")
+        }
     }
 }
