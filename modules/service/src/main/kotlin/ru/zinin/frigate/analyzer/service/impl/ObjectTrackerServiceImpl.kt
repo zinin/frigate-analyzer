@@ -158,6 +158,10 @@ class ObjectTrackerServiceImpl(
         watchedSince: Instant,
     ): DetectionDelta {
         val recordingTimestamp = recording.recordTimestamp
+        // Server time of this evaluation, stamped into updated_at of every track it inserts or matches.
+        // The cleanup goes by it rather than by the recording time, so a backlog processed hours late
+        // keeps its tracks while it is drained.
+        val now = Instant.now(clock)
         val ttlThreshold = recordingTimestamp.minus(properties.ttl)
         val ttlUpperBound = recordingTimestamp.plus(properties.ttl)
         val active = repository.findActive(recording.camId, ttlThreshold, ttlUpperBound).toMutableList()
@@ -207,6 +211,7 @@ class ObjectTrackerServiceImpl(
                         y2 = bbox.y2,
                         lastSeenAt = recordingTimestamp,
                         lastRecordingId = recording.id,
+                        updatedAt = now,
                     )
                 check(updated == 1L) { "Object track $matchId disappeared before update" }
                 matched++
@@ -253,6 +258,7 @@ class ObjectTrackerServiceImpl(
                         bboxY2 = bbox.y2,
                         lastSeenAt = recordingTimestamp,
                         lastRecordingId = recording.id,
+                        updatedAt = now,
                     ),
                 )
                 newClasses += bbox.className

@@ -3,6 +3,7 @@ package ru.zinin.frigate.analyzer.core.repository
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
@@ -73,6 +74,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
                     y2 = 21f,
                     lastSeenAt = baseTime,
                     lastRecordingId = recording.id!!,
+                    updatedAt = baseTime,
                 )
 
             val actual = repository.findById(track.id!!)
@@ -115,6 +117,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
                     y2 = 21f,
                     lastSeenAt = baseTime.minusSeconds(60),
                     lastRecordingId = olderRecording.id!!,
+                    updatedAt = baseTime,
                 )
 
             val actual = repository.findById(existing.id!!)
@@ -143,6 +146,44 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
         }
     }
 
+    @Test
+    fun `updateOnMatch stamps updated_at`() {
+        runBlocking {
+            val recording = recording(baseTime)
+            recordingRepository.save(recording)
+            val track = repository.save(track(lastSeenAt = baseTime.minusSeconds(60), updatedAt = baseTime.minusSeconds(3600)))
+
+            repository.updateOnMatch(
+                id = track.id!!,
+                x1 = 0f,
+                y1 = 0f,
+                x2 = 1f,
+                y2 = 1f,
+                lastSeenAt = baseTime,
+                lastRecordingId = recording.id!!,
+                updatedAt = baseTime.plusSeconds(5),
+            )
+
+            assertEquals(baseTime.plusSeconds(5), repository.findById(track.id!!)!!.updatedAt)
+        }
+    }
+
+    @Test
+    fun `deleteExpired goes by updated_at, not by last_seen_at`() {
+        runBlocking {
+            // A backlog recorded three hours ago but matched just now must survive; an idle track whose
+            // recording time is recent but which nothing touched for five minutes goes.
+            val lateBatch = repository.save(track(lastSeenAt = baseTime.minusSeconds(3 * 3600), updatedAt = baseTime))
+            val idle = repository.save(track(lastSeenAt = baseTime, updatedAt = baseTime.minusSeconds(300)))
+
+            val deleted = repository.deleteExpired(baseTime.minusSeconds(120))
+
+            assertEquals(1L, deleted)
+            assertNotNull(repository.findById(lateBatch.id!!))
+            assertNull(repository.findById(idle.id!!))
+        }
+    }
+
     private fun track(
         id: UUID = UUID.randomUUID(),
         camId: String = "front",
@@ -153,6 +194,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
         bboxY2: Float = 1f,
         lastSeenAt: Instant = baseTime,
         lastRecordingId: UUID? = null,
+        updatedAt: Instant = lastSeenAt,
     ): ObjectTrackEntity =
         ObjectTrackEntity(
             id = id,
@@ -165,6 +207,7 @@ class ObjectTrackRepositoryTest : IntegrationTestBase() {
             bboxY2 = bboxY2,
             lastSeenAt = lastSeenAt,
             lastRecordingId = lastRecordingId,
+            updatedAt = updatedAt,
         )
 
     private fun recording(recordTimestamp: Instant): RecordingEntity {

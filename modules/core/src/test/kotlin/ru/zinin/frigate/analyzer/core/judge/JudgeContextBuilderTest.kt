@@ -226,6 +226,7 @@ class JudgeContextBuilderTest {
                         1652f,
                         ts.minusSeconds(60),
                         UUID.randomUUID(),
+                        ts.minusSeconds(60),
                     ),
                 )
             val root = mapper.readTree(builder.build(candidate.copy(recording = recording.copy(camId = "cam9")), objects, zone).json)

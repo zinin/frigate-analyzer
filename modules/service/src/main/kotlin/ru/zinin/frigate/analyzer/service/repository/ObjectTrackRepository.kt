@@ -34,7 +34,8 @@ interface ObjectTrackRepository : CoroutineCrudRepository<ObjectTrackEntity, UUI
             bbox_x2 = CASE WHEN :lastSeenAt >= last_seen_at THEN :x2 ELSE bbox_x2 END,
             bbox_y2 = CASE WHEN :lastSeenAt >= last_seen_at THEN :y2 ELSE bbox_y2 END,
             last_seen_at = GREATEST(last_seen_at, :lastSeenAt),
-            last_recording_id = CASE WHEN :lastSeenAt >= last_seen_at THEN :lastRecordingId ELSE last_recording_id END
+            last_recording_id = CASE WHEN :lastSeenAt >= last_seen_at THEN :lastRecordingId ELSE last_recording_id END,
+            updated_at = :updatedAt
         WHERE id = :id
         """,
     )
@@ -46,10 +47,16 @@ interface ObjectTrackRepository : CoroutineCrudRepository<ObjectTrackEntity, UUI
         @Param("y2") y2: Float,
         @Param("lastSeenAt") lastSeenAt: Instant,
         @Param("lastRecordingId") lastRecordingId: UUID,
+        @Param("updatedAt") updatedAt: Instant,
     ): Long
 
+    /**
+     * Deletes tracks nothing inserted or matched since [threshold] — server time (`updated_at`), not
+     * the recording time in `last_seen_at`: a backlog processed hours late keeps its tracks while it is
+     * drained.
+     */
     @Modifying
-    @Query("DELETE FROM object_tracks WHERE last_seen_at < :threshold")
+    @Query("DELETE FROM object_tracks WHERE updated_at < :threshold")
     suspend fun deleteExpired(
         @Param("threshold") threshold: Instant,
     ): Long

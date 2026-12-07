@@ -189,7 +189,7 @@ Activation is gated by `@ConditionalOnProperty(application.signal-loss.enabled=t
 
 | Component | Location | Purpose |
 |-----------|----------|---------|
-| ObjectTracksCleanupTask | `core/task/` | `@Scheduled` cleanup of `object_tracks` rows with `last_seen_at < now() - NOTIFICATIONS_TRACK_CLEANUP_RETENTION` |
+| ObjectTracksCleanupTask | `core/task/` | `@Scheduled` cleanup of `object_tracks` rows with `updated_at < now() - NOTIFICATIONS_TRACK_CLEANUP_RETENTION` (`updated_at` is server time of the last insert or match) |
 
 Tracker logic (clustering same-class detections, IoU matching across recordings, TTL refresh) lives in the service module; `object_tracks` schema is documented in `database.md`. The facade calls into the tracker before deciding whether to enqueue a Telegram notification.
 

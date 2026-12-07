@@ -30,6 +30,13 @@ data class ObjectTrackEntity(
     var lastSeenAt: Instant?,
     @Column("last_recording_id")
     var lastRecordingId: UUID? = null,
+    /**
+     * Server time of the last insert or match — unlike [lastSeenAt], which is a recording time.
+     * Cleanup goes by it, so the tracks of a backlog processed hours late live while it is drained.
+     * No default: the column is NOT NULL, and a forgotten value must fail to compile, not to insert.
+     */
+    @Column("updated_at")
+    var updatedAt: Instant?,
 ) : Persistable<UUID> {
     override fun getId(): UUID? = id
 
