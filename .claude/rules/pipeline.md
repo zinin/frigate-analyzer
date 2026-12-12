@@ -87,18 +87,26 @@ WatchRecordsLoop uses selective watching to limit monitored directories:
 - The root recordings directory is always watched to catch new date directories
 - A periodic cleanup removes expired watch keys based on `WATCH_CLEANUP_INTERVAL`
 
-`registerAllDirs` walks with `Files.walkFileTree` and prunes as it goes, rather than filtering after
-the fact. Three rules, all in `preVisitDirectory`:
+`registerAllDirs` walks the directory tree explicitly (iterative DFS, `LinkOption.NOFOLLOW_LINKS`)
+and prunes as it goes, rather than filtering after the fact. **Watch registration happens BEFORE
+`Files.newDirectoryStream(dir)` (`opendir`)**: `Files.walkFileTree` opens the directory stream before
+`preVisitDirectory` runs, and on btrfs (as POSIX `readdir(3)` permits) entries created after
+`opendir()` are omitted from that stream — so a subdirectory created between `opendir()` and
+`dir.register()` (Frigate's `os.makedirs("HH/<camera>")` or `"YYYY-MM-DD/00/<camera>"`) was missed
+by both the walk and inotify, blinding a camera (or all cameras at `00:00 UTC`) for an entire hour.
+Registering first closes that gap: anything created before `register()` already exists when
+`opendir()` runs, and anything created after `register()` emits `ENTRY_CREATE`. Three rules govern
+each visited directory:
 - `depthFromRoot(dir) > CAMERA_DEPTH` (reachable only when `runIteration` passes a deep `start`)
-  returns `SKIP_SUBTREE` **without registering**: nothing below a camera directory ever holds a
+  skips the subtree **without registering**: nothing below a camera directory ever holds a
   watch key, from either call path — such a key would silently vanish after the WatchService is
   recreated.
-- `isPrunableDate` (fail-CLOSED, `RecordingsTree.kt`) returns `SKIP_SUBTREE` for a date outside the
-  window. It is deliberately not `!isWithinWatchPeriod` (fail-OPEN) — the root's date never
-  extracts, and pruning the root would blind the watcher to new date directories.
-- `depthFromRoot(dir) >= CAMERA_DEPTH` returns `SKIP_SUBTREE` after registering the camera
-  directory. Below it there are only `.mp4` files, and the watch key on the camera directory is
-  what delivers ENTRY_CREATE. **`RegistrationResult.visitedFiles == 0` is the observable
+- `isPrunableDate` (fail-CLOSED, `RecordingsTree.kt`) skips a date outside the window. It is
+  deliberately not `!isWithinWatchPeriod` (fail-OPEN) — the root's date never extracts, and
+  pruning the root would blind the watcher to new date directories.
+- `depthFromRoot(dir) >= CAMERA_DEPTH` stops descent after registering the camera directory.
+  Below it there are only `.mp4` files, and the watch key on the camera directory is what
+  delivers ENTRY_CREATE. **`RegistrationResult.visitedFiles == 0` is the observable
   invariant: no recording file is ever enumerated during registration**, and the log line shows it
   directly (`... visited 320 entries (0 files, 0 failed) in 41ms`).
 
@@ -151,18 +159,21 @@ log parsing is tied to its format. Symlinks inside the recordings tree are unsup
 does not follow them and they no longer acquire watch keys.
 
 Error policy — strict root, soft-but-visible subtrees. A failure of the START itself (missing or
-unreadable root: `visitFileFailed` rethrows; root that is a plain file or symlink:
-`NotDirectoryException` from `visitFile`; root that opened and then broke mid-iteration — a stale
-NFS handle, a volume pulled under the walk: `postVisitDirectory` rethrows) stays fatal and lands in the supervisor's
-backoff-and-retry, exactly like `Files.walk` before — an empty "successful" registration can never
-leave health stuck DOWN. An unreadable SUBDIRECTORY reaches `visitFileFailed` (the walk opens a
-directory before `preVisitDirectory` runs) and is counted in `RegistrationResult.failed`, logged
-(per-entry WARNs collapse into one summary after `FAILURE_LOG_LIMIT = 100`) and skipped — accepted
-observable degradation instead of a permanent retry loop over one broken directory. Every caller
-discards `RegistrationResult.failed`, so it reaches neither health nor the backoff progression —
-"observable" means the log line only. The downstream consequence, a camera whose recordings stop
-being indexed, is what the signal-loss monitor alerts on. A failure of
-`dir.register(...)` itself (inotify ENOSPC/EACCES) still aborts the walk and lands in the
+unreadable root: `readAttributes`/`register`/`newDirectoryStream` rethrows; root that is a plain
+file or symlink: `NotDirectoryException`; root that opened and then broke mid-iteration — a stale
+NFS handle, a volume pulled under the walk: `DirectoryIteratorException` cause rethrown) stays fatal
+and lands in the supervisor's backoff-and-retry — an empty "successful" registration can never leave
+health stuck DOWN. An unreadable or vanished SUBDIRECTORY — a per-entry failure (`AccessDeniedException`,
+`NoSuchFileException`, `NotDirectoryException`) from `register()`, or any `IOException` from
+opening `newDirectoryStream()` or calling `readAttributes()` on a non-start entry — is counted in
+`RegistrationResult.failed`, logged (per-entry WARNs collapse into one summary after
+`FAILURE_LOG_LIMIT = 100`) and skipped — accepted observable degradation instead of a permanent
+retry loop over one broken directory (if `register()` succeeded before `newDirectoryStream()`
+failed to open, the newly acquired watch key is cancelled and rolled back).
+Every caller discards `RegistrationResult.failed`, so it reaches neither health nor the backoff
+progression — "observable" means the log line only. The downstream consequence, a camera whose
+recordings stop being indexed, is what the signal-loss monitor alerts on. A watch-service-level
+failure of `dir.register(...)` itself (e.g. inotify `ENOSPC`) still aborts the walk and lands in the
 supervisor's backoff-and-retry, as before.
 
 WatchRecordsLoop parses `.mp4` filenames to extract camera ID, date, time, timestamp.

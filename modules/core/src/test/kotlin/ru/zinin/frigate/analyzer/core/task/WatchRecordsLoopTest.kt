@@ -18,6 +18,8 @@ import ru.zinin.frigate.analyzer.model.dto.RecordingFileDto
 import ru.zinin.frigate.analyzer.model.request.CreateRecordingRequest
 import ru.zinin.frigate.analyzer.service.helper.RecordingEntityHelper
 import ru.zinin.frigate.analyzer.service.helper.RecordingFileHelper
+import java.io.IOException
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -307,8 +309,8 @@ class WatchRecordsLoopTest {
 
             val result = loopFor(root).registerAllDirs(root, watchService, dirs)
 
-            // 48 .mp4 files exist on disk. None of them may ever reach visitFile: the walk stops
-            // at the camera level, and visitedFiles counts exactly what visitFile saw.
+            // 48 .mp4 files exist on disk. None of them may ever be enumerated: the walk stops at
+            // the camera level, and visitedFiles counts non-directory entries seen above it.
             assertEquals(17, result.visitedEntries)
             assertEquals(0, result.visitedFiles, "no recording file may be enumerated during registration")
         } finally {
@@ -430,8 +432,9 @@ class WatchRecordsLoopTest {
             buildCanonicalTree(root)
             Files.setPosixFilePermissions(locked, emptySet<PosixFilePermission>())
             // Under root (typical CI containers) chmod 000 does not restrict access, the assumption
-            // below is always false and the test silently skips — the visitFileFailed path has
-            // automated coverage only on machines with a regular UID. Known and accepted.
+            // below is always false and the test silently skips — the chmod-000 integration path
+            // has coverage only on machines with a regular UID (the per-entry skip logic itself is
+            // also covered deterministically via SnapshotOnOpenFileSystem below).
             assumeTrue(
                 runCatching { Files.newDirectoryStream(locked).use { it.iterator().hasNext() } }.isFailure,
                 "chmod 000 does not restrict this user (running as root?) — cannot simulate an unreadable directory",
@@ -569,6 +572,289 @@ class WatchRecordsLoopTest {
             watchService.close()
             outside.toFile().deleteRecursively()
             root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs registers a camera directory created right before its hour directory is watched`() {
+        val realRoot = Files.createTempDirectory("rad-hour-race")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realHour = Files.createDirectories(realRoot.resolve("2026-05-23/21"))
+            lateinit var wrappedHour: Path
+            val events = mutableListOf<String>()
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onBeforeRegister = { dir ->
+                        // Models Frigate's os.makedirs("21/cam4") creating cam4 right before 21 acquires
+                        // its inotify watch. If registerAllDirs opens DirectoryStream(21) before calling
+                        // 21.register(), btrfs/POSIX omits cam4 from the open stream AND inotify misses it.
+                        if (dir == wrappedHour) {
+                            events += "register:21"
+                            Files.createDirectories(realHour.resolve("cam4"))
+                        }
+                    },
+                    onBeforeOpenStream = { dir ->
+                        if (dir == wrappedHour) events += "open:21"
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedHour = fs.wrap(realHour)
+            val wrappedCam = wrappedHour.resolve("cam4")
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            val result = loopFor(wrappedRoot).registerAllDirs(wrappedHour, watchService, dirs)
+
+            assertEquals(listOf("register:21", "open:21"), events)
+            assertEquals(2, result.registered)
+            assertTrue(dirs.containsKey(wrappedHour))
+            assertTrue(dirs.containsKey(wrappedCam), "cam4 must be registered even when created just before hour watch")
+            assertEquals(listOf(wrappedCam), result.newCameraDirs)
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs registers hour and camera created right before a new date directory is watched`() {
+        val realRoot = Files.createTempDirectory("rad-day-race")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realDate = Files.createDirectories(realRoot.resolve("2026-05-23"))
+            lateinit var wrappedDate: Path
+            lateinit var wrappedHour: Path
+            val events = mutableListOf<String>()
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onBeforeRegister = { dir ->
+                        // Day rollover race (00:00 UTC): Frigate's os.makedirs("2026-05-23/00/cam4")
+                        // creates 00 right before 2026-05-23 is watched, and cam4 right before 00 is watched.
+                        when (dir) {
+                            wrappedDate -> {
+                                events += "register:date"
+                                Files.createDirectories(realDate.resolve("00"))
+                            }
+
+                            wrappedHour -> {
+                                events += "register:00"
+                                Files.createDirectories(realDate.resolve("00/cam4"))
+                            }
+                        }
+                    },
+                    onBeforeOpenStream = { dir ->
+                        when (dir) {
+                            wrappedDate -> events += "open:date"
+                            wrappedHour -> events += "open:00"
+                        }
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedDate = fs.wrap(realDate)
+            wrappedHour = wrappedDate.resolve("00")
+            val wrappedCam = wrappedHour.resolve("cam4")
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            val result = loopFor(wrappedRoot).registerAllDirs(wrappedDate, watchService, dirs)
+
+            assertEquals(listOf("register:date", "open:date", "register:00", "open:00"), events)
+            assertEquals(3, result.registered)
+            assertTrue(dirs.containsKey(wrappedDate))
+            assertTrue(dirs.containsKey(wrappedHour), "hour 00 must be registered on day rollover race")
+            assertTrue(dirs.containsKey(wrappedCam), "cam4 must be registered on day rollover race")
+            assertEquals(listOf(wrappedCam), result.newCameraDirs)
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs aborts when registering a subdirectory fails with a watch service IOException`() {
+        val realRoot = Files.createTempDirectory("rad-enospc")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realHour = Files.createDirectories(realRoot.resolve("2026-05-23/21"))
+            lateinit var wrappedHour: Path
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onBeforeRegister = { dir ->
+                        if (dir == wrappedHour) {
+                            throw IOException("User limit of inotify watches reached")
+                        }
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedHour = fs.wrap(realHour)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            assertThrows<IOException> {
+                loopFor(wrappedRoot).registerAllDirs(wrappedRoot, watchService, dirs)
+            }
+            assertFalse(dirs.containsKey(wrappedHour))
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs skips subdirectories whose registration fails with per-entry IOExceptions`() {
+        val realRoot = Files.createTempDirectory("rad-per-entry-register")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realDenied = Files.createDirectories(realRoot.resolve("2026-05-23/00"))
+            val realGone = Files.createDirectories(realRoot.resolve("2026-05-23/01"))
+            val realReplaced = Files.createDirectories(realRoot.resolve("2026-05-23/02"))
+            Files.createDirectories(realRoot.resolve("2026-05-23/03/cam1"))
+            lateinit var wrappedDenied: Path
+            lateinit var wrappedGone: Path
+            lateinit var wrappedReplaced: Path
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onBeforeRegister = { dir ->
+                        when (dir) {
+                            wrappedDenied -> throw AccessDeniedException(dir.toString())
+                            wrappedGone -> throw NoSuchFileException(dir.toString())
+                            wrappedReplaced -> throw NotDirectoryException(dir.toString())
+                        }
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedDenied = fs.wrap(realDenied)
+            wrappedGone = fs.wrap(realGone)
+            wrappedReplaced = fs.wrap(realReplaced)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            val result = loopFor(wrappedRoot).registerAllDirs(wrappedRoot, watchService, dirs)
+
+            assertEquals(3, result.failed)
+            // root + 2026-05-23 + 03 + cam1 = 4; all three failing hour dirs skipped without aborting.
+            assertEquals(4, result.registered)
+            assertFalse(dirs.containsKey(wrappedDenied))
+            assertFalse(dirs.containsKey(wrappedGone))
+            assertFalse(dirs.containsKey(wrappedReplaced))
+            assertTrue(dirs.containsKey(wrappedRoot.resolve("2026-05-23/03/cam1")))
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs rolls back watch key when opening a newly registered subdirectory fails`() {
+        val realRoot = Files.createTempDirectory("rad-open-fail")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realHour = Files.createDirectories(realRoot.resolve("2026-05-23/00"))
+            Files.createDirectories(realRoot.resolve("2026-05-23/01/cam1"))
+            lateinit var wrappedHour: Path
+            var rolledBackKey: WatchKey? = null
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onAfterRegister = { dir, key ->
+                        if (dir == wrappedHour) rolledBackKey = key
+                    },
+                    onBeforeOpenStream = { dir ->
+                        // Models a WatchService where register() succeeds on an unreadable directory
+                        // (e.g. PollingWatchService on macOS) and opening its stream then throws.
+                        if (dir == wrappedHour) {
+                            throw AccessDeniedException(dir.toString())
+                        }
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedHour = fs.wrap(realHour)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            val result = loopFor(wrappedRoot).registerAllDirs(wrappedRoot, watchService, dirs)
+
+            assertFalse(dirs.containsKey(wrappedHour), "failed directory must not stay in registeredDirs")
+            assertFalse(requireNotNull(rolledBackKey).isValid, "rolled-back WatchKey must be cancelled")
+            assertEquals(1, result.failed)
+            // root + 2026-05-23 + 01 + cam1 = 4 (00 was rolled back).
+            assertEquals(4, result.registered)
+            assertTrue(dirs.containsKey(wrappedRoot.resolve("2026-05-23/01/cam1")))
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs rolls back watch key when opening start directory fails`() {
+        val realRoot = Files.createTempDirectory("rad-start-open-fail")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            lateinit var wrappedRoot: Path
+            var startKey: WatchKey? = null
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onAfterRegister = { dir, key ->
+                        if (dir == wrappedRoot) startKey = key
+                    },
+                    onBeforeOpenStream = { dir ->
+                        if (dir == wrappedRoot) {
+                            throw AccessDeniedException(dir.toString())
+                        }
+                    },
+                )
+            wrappedRoot = fs.wrap(realRoot)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+
+            assertThrows<AccessDeniedException> {
+                loopFor(wrappedRoot).registerAllDirs(wrappedRoot, watchService, dirs)
+            }
+
+            assertTrue(dirs.isEmpty(), "failed start must not leak into registeredDirs")
+            assertFalse(requireNotNull(startKey).isValid, "rolled-back start WatchKey must be cancelled")
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `registerAllDirs preserves pre-existing watch key when opening an already registered subdirectory fails`() {
+        val realRoot = Files.createTempDirectory("rad-rewalk-open-fail")
+        val watchService = FileSystems.getDefault().newWatchService()
+        try {
+            val realHour = Files.createDirectories(realRoot.resolve("2026-05-23/00"))
+            lateinit var wrappedHour: Path
+            var failOpen = false
+            val fs =
+                SnapshotOnOpenFileSystem(
+                    delegate = realRoot.fileSystem,
+                    onBeforeOpenStream = { dir ->
+                        if (failOpen && dir == wrappedHour) {
+                            throw AccessDeniedException(dir.toString())
+                        }
+                    },
+                )
+            val wrappedRoot = fs.wrap(realRoot)
+            wrappedHour = fs.wrap(realHour)
+            val dirs = ConcurrentHashMap<Path, WatchKey>()
+            val loop = loopFor(wrappedRoot)
+
+            loop.registerAllDirs(wrappedRoot, watchService, dirs)
+            val existingKey = requireNotNull(dirs[wrappedHour])
+            failOpen = true
+
+            val second = loop.registerAllDirs(wrappedRoot, watchService, dirs)
+
+            assertEquals(0, second.registered)
+            assertEquals(1, second.failed)
+            assertEquals(existingKey, dirs[wrappedHour], "pre-existing WatchKey must stay in registeredDirs")
+            assertTrue(existingKey.isValid, "pre-existing WatchKey must not be cancelled")
+        } finally {
+            watchService.close()
+            realRoot.toFile().deleteRecursively()
         }
     }
 

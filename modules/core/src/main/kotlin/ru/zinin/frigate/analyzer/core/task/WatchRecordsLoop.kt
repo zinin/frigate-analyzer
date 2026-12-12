@@ -8,13 +8,14 @@ import ru.zinin.frigate.analyzer.model.request.CreateRecordingRequest
 import ru.zinin.frigate.analyzer.service.helper.RecordingEntityHelper
 import ru.zinin.frigate.analyzer.service.helper.RecordingFileHelper
 import java.io.IOException
+import java.nio.file.AccessDeniedException
 import java.nio.file.ClosedWatchServiceException
-import java.nio.file.FileVisitResult
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.NotDirectoryException
 import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardWatchEventKinds.ENTRY_CREATE
 import java.nio.file.StandardWatchEventKinds.OVERFLOW
 import java.nio.file.WatchEvent
@@ -51,24 +52,31 @@ data class IterationResult(
 )
 
 /**
+ * Per-entry filesystem failures that degrade only a single subdirectory (unreadable permissions,
+ * directory removed or replaced under the walk). Everything else from `Path.register(...)` — notably
+ * `ENOSPC` (inotify watch limit) — is a watch-service-level failure and must abort the walk.
+ */
+private fun isPerEntryFailure(exc: IOException): Boolean =
+    exc is AccessDeniedException || exc is NoSuchFileException || exc is NotDirectoryException
+
+/**
  * Outcome of one [WatchRecordsLoop.registerAllDirs] traversal.
  *
- * [visitedFiles] is the load-bearing number: it counts entries delivered to `visitFile` — files
- * and symlinks ABOVE the camera level. On Frigate's tree it is 0 on every call (first walk,
- * re-walk over a populated map, runIteration sub-walks alike): the walk never descends below
- * [CAMERA_DEPTH], so no `.mp4` is ever enumerated — which is exactly the regression this
- * traversal exists to prevent, observable straight from the log line.
+ * [visitedFiles] is the load-bearing number: it counts non-directory entries (files and symlinks)
+ * seen ABOVE the camera level. On Frigate's tree it is 0 on every call (first walk, re-walk over a
+ * populated map, runIteration sub-walks alike): the walk never lists below [CAMERA_DEPTH], so no
+ * `.mp4` is ever enumerated — which is exactly the regression this traversal exists to prevent,
+ * observable straight from the log line.
  *
  * [registered] counts NEW insertions only; a repeat walk over already-registered directories
  * reports 0 while still visiting them, so no arithmetic identity ties it to [visitedEntries].
  *
- * [failed] counts unreadable entries the walk skipped ([java.nio.file.SimpleFileVisitor]'s
- * visitFileFailed). Non-zero means partial blindness until the next full re-registration —
- * an accepted, observable degradation (it is printed in the log line). Two things are deliberately
- * outside it: a failure of the START itself is rethrown so the supervisor retries with backoff —
- * from all three callbacks that can report one, `postVisitDirectory` included — and a SUBdirectory
- * that fails AFTER it opened (a stale NFS handle, a directory Frigate removed under the walk) is
- * reported to `postVisitDirectory`, which logs it only — the same exclusion
+ * [failed] counts unreadable or vanished entries below `start` that the walk skipped. Non-zero
+ * means partial blindness until the next full re-registration — an accepted, observable degradation
+ * (it is printed in the log line). Two things are deliberately outside it: a failure of the START
+ * itself is rethrown so the supervisor retries with backoff — missing, non-directory/symlink,
+ * unreadable, or broken mid-iteration — and a SUBdirectory whose stream breaks AFTER it opened (a
+ * stale NFS handle, a directory Frigate removed mid-iteration) is logged only — the same exclusion
  * `FirstTimeScanTask.ScanResult.failed` names. So `failed == 0` does not by itself prove the walk
  * saw everything; the WARNs do.
  *
@@ -254,107 +262,136 @@ class WatchRecordsLoop(
         var misplacedDateReported = false
         val startedAt = System.nanoTime()
 
-        Files.walkFileTree(
-            start,
-            object : SimpleFileVisitor<Path>() {
-                override fun preVisitDirectory(
-                    dir: Path,
-                    attrs: BasicFileAttributes,
-                ): FileVisitResult {
-                    visited++
-                    // Nothing below a camera directory ever holds a watch key, from EITHER call
-                    // path: runIteration may pass a start deeper than CAMERA_DEPTH, and a key
-                    // taken there would silently vanish after the WatchService is recreated —
-                    // the startup walk would never restore it.
-                    if (depthFromRoot(dir, root) > CAMERA_DEPTH) {
-                        return FileVisitResult.SKIP_SUBTREE
+        fun recordFailure(
+            path: Path,
+            exc: IOException,
+        ) {
+            failed++
+            if (failed <= FAILURE_LOG_LIMIT) {
+                logger.warn { "Registration: skipping unreadable entry $path (${exc.message})" }
+                logger.debug(exc) { "Registration: failure details for $path" }
+            }
+        }
+
+        // Strict start check without FOLLOW_LINKS: a missing, unreadable, plain-file, or symlinked
+        // start must fail and remain retryable by ensureWatchService instead of reporting health UP
+        // over an empty map.
+        val startAttrs = Files.readAttributes(start, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!startAttrs.isDirectory) {
+            throw NotDirectoryException(start.toString())
+        }
+
+        val pending = ArrayDeque<Path>()
+        pending.addLast(start)
+
+        while (pending.isNotEmpty()) {
+            val dir = pending.removeLast()
+            visited++
+            val depth = depthFromRoot(dir, root)
+
+            // Nothing below a camera directory ever holds a watch key, from EITHER call path:
+            // runIteration may pass a start deeper than CAMERA_DEPTH, and a key taken there would
+            // silently vanish after the WatchService is recreated — the startup walk would never
+            // restore it.
+            if (depth > CAMERA_DEPTH) {
+                continue
+            }
+            // The date check runs at EVERY level, not just at depth 1: it is pure string work, and
+            // that keeps the PRUNE independent of where dates actually sit. Descent is what depth
+            // controls — and with it camera registration, which is why the misplaced-root detector
+            // below exists.
+            if (isPrunableDate(dir, root, cutoff)) {
+                pruned++
+                continue
+            }
+            if (!misplacedDateReported && isDateAtUnexpectedDepth(dir, root)) {
+                misplacedDateReported = true
+                logger.warn {
+                    "Registration: date directory at unexpected depth: $dir — " +
+                        "check FRIGATE_RECORDS_FOLDER (it probably points one level above the recordings root)"
+                }
+            }
+
+            // Register the watch key BEFORE opening DirectoryStream(dir).
+            // Files.walkFileTree opens DirectoryStream (opendir) before preVisitDirectory runs; on
+            // btrfs (and per POSIX readdir(3)) entries created after opendir() are omitted from that
+            // stream, so a subdirectory created between opendir() and dir.register() (e.g. Frigate's
+            // os.makedirs("HH/cam4") or "YYYY-MM-DD/00/cam4") is missed by BOTH the walk and inotify.
+            // Registering first closes the TOCTOU window: anything created before register() already
+            // exists when opendir() runs, and anything created after register() emits ENTRY_CREATE.
+            var addedKey: WatchKey? = null
+            try {
+                registeredDirs.computeIfAbsent(dir) {
+                    val k = dir.register(watchService, ENTRY_CREATE)
+                    registered++
+                    // add(), not +=: Path is itself an Iterable<Path>, so += would pick the
+                    // collection overload and splice the path's name elements into the list.
+                    if (depth == CAMERA_DEPTH) newCameraDirs.add(dir)
+                    addedKey = k
+                    k
+                }
+            } catch (e: IOException) {
+                if (dir == start || !isPerEntryFailure(e)) throw e
+                recordFailure(dir, e)
+                continue
+            }
+
+            if (depth >= CAMERA_DEPTH) {
+                continue
+            }
+
+            val stream =
+                try {
+                    Files.newDirectoryStream(dir)
+                } catch (e: IOException) {
+                    addedKey?.let { key ->
+                        key.cancel()
+                        registeredDirs.remove(dir, key)
+                        registered--
                     }
-                    // The date check runs at EVERY level, not just at depth 1: it is pure string
-                    // work, and that keeps the PRUNE independent of where dates actually sit.
-                    // Descent is what depth controls — and with it camera registration, which is
-                    // why the misplaced-root detector below exists.
-                    if (isPrunableDate(dir, root, cutoff)) {
-                        pruned++
-                        return FileVisitResult.SKIP_SUBTREE
-                    }
-                    if (!misplacedDateReported && isDateAtUnexpectedDepth(dir, root)) {
-                        misplacedDateReported = true
-                        logger.warn {
-                            "Registration: date directory at unexpected depth: $dir — " +
-                                "check FRIGATE_RECORDS_FOLDER (it probably points one level above the recordings root)"
+                    if (dir == start) throw e
+                    recordFailure(dir, e)
+                    continue
+                }
+
+            val subdirs = mutableListOf<Path>()
+            try {
+                stream.use { entries ->
+                    for (entry in entries) {
+                        val attrs =
+                            try {
+                                Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                            } catch (e: IOException) {
+                                visited++
+                                recordFailure(entry, e)
+                                continue
+                            }
+                        if (attrs.isDirectory) {
+                            subdirs.add(entry)
+                        } else {
+                            visited++
+                            visitedFiles++
                         }
                     }
-                    registeredDirs.computeIfAbsent(dir) {
-                        val k = dir.register(watchService, ENTRY_CREATE)
-                        registered++
-                        // add(), not +=: Path is itself an Iterable<Path>, so += would pick the
-                        // collection overload and splice the path's name elements into the list.
-                        if (depthFromRoot(dir, root) == CAMERA_DEPTH) newCameraDirs.add(dir)
-                        k
-                    }
-                    return if (depthFromRoot(dir, root) >= CAMERA_DEPTH) {
-                        FileVisitResult.SKIP_SUBTREE
-                    } else {
-                        FileVisitResult.CONTINUE
-                    }
                 }
+            } catch (e: DirectoryIteratorException) {
+                val cause: Throwable = e.cause ?: e
+                // Stream broke mid-iteration (stale NFS handle, volume pulled, dir removed): a
+                // broken start stays fatal so ensureWatchService retries; a broken subdirectory is
+                // logged only, matching FirstTimeScanTask.ScanResult.failed.
+                if (dir == start) throw cause
+                logger.warn { "Registration: error after visiting $dir (${cause.message})" }
+                logger.debug(cause) { "Registration: failure details for $dir" }
+            } catch (e: IOException) {
+                if (dir == start) throw e
+                logger.warn { "Registration: error after visiting $dir (${e.message})" }
+                logger.debug(e) { "Registration: failure details for $dir" }
+            }
 
-                override fun visitFile(
-                    file: Path,
-                    attrs: BasicFileAttributes,
-                ): FileVisitResult {
-                    // A start that is a plain file or a symlink (the walk runs without
-                    // FOLLOW_LINKS, so a symlinked root is classified as a FILE): an empty
-                    // "successful" registration would report health DOWN forever with no retry.
-                    if (file == start) throw NotDirectoryException(start.toString())
-                    visited++
-                    visitedFiles++
-                    return FileVisitResult.CONTINUE
-                }
-
-                // SimpleFileVisitor rethrows by default, which would abort the whole registration
-                // because of a single unreadable directory. The walk opens a directory BEFORE
-                // preVisitDirectory, so an unreadable one arrives here, not there. Message-only
-                // WARN: on a mass failure (unmounted subtree) a stack trace per entry floods the
-                // log; the full trace is one DEBUG switch away.
-                override fun visitFileFailed(
-                    file: Path,
-                    exc: IOException,
-                ): FileVisitResult {
-                    // A failure of the START itself (missing or unreadable root) must stay fatal
-                    // and retryable, exactly like Files.walk today: ensureWatchService catches,
-                    // calls onRegistrationFailure and retries with backoff.
-                    if (file == start) throw exc
-                    visited++
-                    failed++
-                    if (failed <= FAILURE_LOG_LIMIT) {
-                        logger.warn { "Registration: skipping unreadable entry $file (${exc.message})" }
-                        logger.debug(exc) { "Registration: failure details for $file" }
-                    }
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun postVisitDirectory(
-                    dir: Path,
-                    exc: IOException?,
-                ): FileVisitResult {
-                    if (exc != null) {
-                        // The THIRD way the start can fail, and the only one that does not reach
-                        // visitFileFailed or visitFile: the root opened, then its iteration broke
-                        // (stale NFS handle, volume pulled, directory removed under the walk).
-                        // Without this the walk would return normally and the supervisor would call
-                        // onRegistrationSuccess() over a half-built map — health UP while blind,
-                        // which is the misleading success this traversal exists to remove.
-                        // Directories registered before the break stay in registeredDirs; the
-                        // retry's computeIfAbsent skips them, so re-throwing costs nothing.
-                        if (dir == start) throw exc
-                        logger.warn { "Registration: error after visiting $dir (${exc.message})" }
-                        logger.debug(exc) { "Registration: failure details for $dir" }
-                    }
-                    return FileVisitResult.CONTINUE
-                }
-            },
-        )
+            for (i in subdirs.lastIndex downTo 0) {
+                pending.addLast(subdirs[i])
+            }
+        }
 
         if (failed > FAILURE_LOG_LIMIT) {
             logger.warn { "Registration: ${failed - FAILURE_LOG_LIMIT} more unreadable entries suppressed" }
